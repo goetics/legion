@@ -1,5 +1,12 @@
 # legion
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/legion-mark-dark.svg">
+    <img src="assets/legion-mark-light.svg" alt="" width="240">
+  </picture>
+</p>
+
 **Status:** `experimental`
 
 Quota-aware routing, atomic leases, and DuckDB telemetry for multi-agent coding swarms—paired with the `legion` orchestrator skill in [goetics/ars](https://github.com/goetics/ars).
