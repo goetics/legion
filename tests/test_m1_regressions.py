@@ -319,10 +319,10 @@ def test_cli_json_argparse_error_and_storage_error_and_short_write(
     err_json = json.loads(capsys.readouterr().out)
     assert err_json["error"]["code"] == "INVALID_INPUT"
 
-    # File as state_dir triggers StorageError -> exit 5 with JSON envelope.
+    # File as state_dir triggers StorageError -> exit 5 with JSON envelope on stateful quota call.
     blocker = tmp_path / "not_a_dir"
     blocker.write_text("x", encoding="utf-8")
-    rc_store = main(["--state-dir", str(blocker), "--json", "quota", "--sensitivity", "local_only"])
+    rc_store = main(["--state-dir", str(blocker), "--json", "quota", "--provider", "google"])
     assert rc_store == EXIT_STORAGE_ERROR
     store_json = json.loads(capsys.readouterr().out)
     assert store_json["error"]["code"] == "STORAGE_ERROR"

@@ -37,6 +37,7 @@ from legion.quota.codex import CodexPoller
 from legion.routing.constraints import requires_cross_provider
 from legion.state.store import MAX_LEASE_TTL_SEC, CoordStore
 from legion.telemetry.logger import TelemetryLogger
+from legion.telemetry.reporter import ReportResult, generate_report, parse_since_window
 
 _MAX_ERROR_DIAGNOSTIC_BYTES = 512
 
@@ -126,7 +127,7 @@ class LegionService:
         self._config = config
         self._state_dir = state_dir
         self._clock: Clock = clock or SystemClock()
-        self._store = CoordStore(state_dir / "state" / "coord.sqlite3")
+        self._coord_store: CoordStore | None = None
         self._logger = TelemetryLogger(state_dir / "telemetry")
         self._pollers: dict[QuotaProvider, QuotaPollerProtocol] = {
             QuotaProvider.GOOGLE: agy_poller
@@ -143,6 +144,12 @@ class LegionService:
                 clock=self._clock,
             ),
         }
+
+    @property
+    def _store(self) -> CoordStore:
+        if self._coord_store is None:
+            self._coord_store = CoordStore(self._state_dir / "state" / "coord.sqlite3")
+        return self._coord_store
 
     def get_quota(
         self,
@@ -469,3 +476,23 @@ class LegionService:
     def cancel_lease(self, lease_id: str, *, reason: str) -> LeaseRecord:
         _validate_non_empty(lease_id, "lease_id")
         return self._store.cancel_lease(lease_id, reason=reason, clock=self._clock)
+
+    def report(
+        self,
+        *,
+        since: str | None = None,
+        until: str | None = None,
+        provider: Provider | None = None,
+        campaign_id: str | None = None,
+    ) -> ReportResult:
+        now = self._clock.now_utc()
+        since_dt = parse_since_window(since, now_utc=now)
+        until_dt = parse_since_window(until, now_utc=now)
+        return generate_report(
+            self._state_dir / "telemetry",
+            since_utc=since_dt,
+            until_utc=until_dt,
+            provider=provider,
+            campaign_id=campaign_id,
+            reserve_floor_bps=self._config.reserve_floor_bps,
+        )

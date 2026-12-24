@@ -38,6 +38,7 @@ from legion.domain.models import (
     format_utc,
 )
 from legion.service import LegionService, QuotaResult, RecordResult
+from legion.telemetry.reporter import ReportResult
 
 
 class _LegionArgumentParser(argparse.ArgumentParser):
@@ -193,6 +194,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cancel.add_argument("--lease-id", required=True, help="Lease ID to cancel")
     p_cancel.add_argument("--reason", required=True, help="Cancellation reason")
 
+    p_report = sub.add_parser(
+        "report", parents=[sub_common], help="Query JSONL telemetry via DuckDB analytics"
+    )
+    p_report.add_argument("--since", default=None, help="Window start (RFC3339 or relative e.g. 7d, 14d)")
+    p_report.add_argument("--until", default=None, help="Window end (RFC3339 or relative)")
+    p_report.add_argument(
+        "--provider",
+        choices=[p.value for p in Provider] + ["all"],
+        default="all",
+        help="Filter by provider (default: all)",
+    )
+    p_report.add_argument("--campaign-id", default=None, help="Filter by campaign ID")
+
     return parser
 
 
@@ -268,6 +282,61 @@ def _run_route(service: LegionService, args: argparse.Namespace, default_ttl: in
     if decision.selected is not None:
         return EXIT_OK
     return EXIT_QUOTA_UNAVAILABLE if decision.all_quota_unavailable else EXIT_NO_ELIGIBLE_PROVIDER
+
+
+def _render_report_text(report: ReportResult) -> None:
+    print(
+        f"Legion Telemetry Report (provider={report.provider_filter}, corrupt_records={report.corrupt_records})"
+    )
+    print("  By (provider, model, kind):")
+    if not report.by_slice:
+        print("    (no attempt records in window)")
+    for s in report.by_slice:
+        fp_str = (
+            f"{s.first_pass_acceptance_rate * 100:.1f}%"
+            if s.first_pass_acceptance_rate is not None
+            else "n/a"
+        )
+        print(
+            f"    {s.provider:<7} {s.model:<24} {s.kind:<19} "
+            f"tasks={s.total_tasks} acc={s.accepted_tasks} "
+            f"first_pass={fp_str} "
+            f"avg_corr={s.avg_correction_cycles:.2f} avg_stall={s.avg_stall_retries:.2f}"
+        )
+    print("  Weekly Burn (by reset interval):")
+    if not report.weekly_burn:
+        print("    (no quota snapshots in window)")
+    for w in report.weekly_burn:
+        hit = (
+            f"{w.reserve_floor_hit_day} ({w.reserve_floor_hit_at_utc})"
+            if w.reserve_floor_hit_day
+            else "never"
+        )
+        burn_str = f"{w.observed_burn_wk_pct * 100:.1f}%" if w.observed_burn_wk_pct is not None else "n/a"
+        per_task = (
+            f"{w.wk_pct_per_accepted_task * 100:.2f}%" if w.wk_pct_per_accepted_task is not None else "n/a"
+        )
+        floor_pct = w.reserve_floor_used_bps / 100.0
+        print(
+            f"    {w.provider:<7} reset={w.reset_wk_at} "
+            f"peak={w.peak_used_wk_pct * 100:.1f}% burn={burn_str} "
+            f"floor_{floor_pct:.0f}%_hit={hit} acc={w.accepted_tasks} burn/task={per_task}"
+        )
+
+
+def _run_report(service: LegionService, args: argparse.Namespace) -> int:
+    prov = None if args.provider == "all" else Provider(args.provider)
+    res = service.report(
+        since=args.since,
+        until=args.until,
+        provider=prov,
+        campaign_id=args.campaign_id,
+    )
+    if args.as_json:
+        _print_json(res.to_dict())
+    else:
+        _render_report_text(res)
+    return EXIT_OK
 
 
 def _run_lease(service: LegionService, args: argparse.Namespace) -> int:
@@ -427,6 +496,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_route(service, args, config.default_lease_ttl_sec)
         if args.command == "lease":
             return _run_lease(service, args)
+        if args.command == "report":
+            return _run_report(service, args)
         raise InvalidInputError(f"Unsupported command: {args.command}")
     except LegionError as exc:
         if args.as_json:
