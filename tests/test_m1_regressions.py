@@ -307,7 +307,7 @@ def test_agy_malformed_types_and_config_nan_rejected(tmp_path: Path) -> None:
 
     nan_cfg = tmp_path / "nan.toml"
     nan_cfg.write_text("[quota]\nagy_timeout_sec = nan\n", encoding="utf-8")
-    with pytest.raises(ConfigError, match="finite positive"):
+    with pytest.raises(ConfigError, match="finite"):
         load_config(nan_cfg)
 
 

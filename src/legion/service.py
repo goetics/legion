@@ -12,22 +12,30 @@ from typing import Any, Protocol
 from legion.config import LegionConfig
 from legion.domain.errors import InvalidInputError, QuotaPollError
 from legion.domain.models import (
+    BPS_SCALE,
     SCHEMA_VERSION,
+    AssuranceTier,
     AttemptEvent,
     Clock,
+    LeaseRecord,
     LeaseState,
+    Provider,
     ProviderQuotaSnapshot,
     QuotaProvider,
     QuotaSnapshotEvent,
     QuotaStatus,
+    RouteDecision,
+    RouteRequest,
     Sensitivity,
     SystemClock,
     TaskEvent,
+    TaskKind,
     format_utc,
 )
 from legion.quota.agy import AgyPoller
 from legion.quota.codex import CodexPoller
-from legion.state.store import CoordStore
+from legion.routing.constraints import requires_cross_provider
+from legion.state.store import MAX_LEASE_TTL_SEC, CoordStore
 from legion.telemetry.logger import TelemetryLogger
 
 _MAX_ERROR_DIAGNOSTIC_BYTES = 512
@@ -290,3 +298,174 @@ class LegionService:
             log_path=log_path,
             lease_state=None,
         )
+
+    def route(self, request: RouteRequest) -> RouteDecision:
+        _validate_non_empty(request.campaign_id, "campaign_id")
+        _validate_non_empty(request.task_id, "task_id")
+        _validate_non_empty(request.attempt_id, "attempt_id")
+        try:
+            norm_sensitivity = Sensitivity(request.sensitivity)
+            norm_kind = TaskKind(request.kind)
+            norm_tier = AssuranceTier(request.assurance_tier)
+        except ValueError as exc:
+            raise InvalidInputError(f"Invalid routing enum value: {exc}") from exc
+
+        if request.lease_ttl_sec <= 0 or request.lease_ttl_sec > MAX_LEASE_TTL_SEC:
+            raise InvalidInputError(
+                f"lease_ttl_sec must be in [1, {MAX_LEASE_TTL_SEC}], got {request.lease_ttl_sec}"
+            )
+        if request.est_tokens is not None and request.est_tokens <= 0:
+            raise InvalidInputError(f"est_tokens must be > 0, got {request.est_tokens}")
+        if request.est_5h_bps is not None and not (0 <= request.est_5h_bps <= BPS_SCALE):
+            raise InvalidInputError(f"est_5h_bps must be in [0, {BPS_SCALE}], got {request.est_5h_bps}")
+        if request.est_wk_bps is not None and not (0 <= request.est_wk_bps <= BPS_SCALE):
+            raise InvalidInputError(f"est_wk_bps must be in [0, {BPS_SCALE}], got {request.est_wk_bps}")
+
+        if requires_cross_provider(norm_kind, norm_tier) and request.author_provider is None:
+            raise InvalidInputError(
+                f"author_provider is required for kind={norm_kind.value} at assurance_tier={norm_tier.value}"
+            )
+
+        warnings: list[str] = []
+
+        # Non-metered fast paths: never poll cloud providers on local_only or eligible PRIME-first.
+        if norm_sensitivity is Sensitivity.LOCAL_ONLY:
+            if requires_cross_provider(norm_kind, norm_tier) and request.author_provider is Provider.LOCAL:
+                return RouteDecision(
+                    decision="NO_ELIGIBLE_PROVIDER",
+                    campaign_id=request.campaign_id,
+                    task_id=request.task_id,
+                    attempt_id=request.attempt_id,
+                    lease_id=None,
+                    lease_replayed=False,
+                    selected=None,
+                    selected_score=None,
+                    selected_pace_ratio=None,
+                    candidates={},
+                    warnings=(
+                        "LOCAL_ONLY_SELF_REVIEW_BLOCKED: cannot select local provider to review local author",
+                    ),
+                )
+            resolution = self._config.resolve_model(Provider.LOCAL, norm_kind, norm_tier)
+            return RouteDecision(
+                decision="SELECTED",
+                campaign_id=request.campaign_id,
+                task_id=request.task_id,
+                attempt_id=request.attempt_id,
+                lease_id=None,
+                lease_replayed=False,
+                selected=resolution,
+                selected_score=None,
+                selected_pace_ratio=None,
+                candidates={},
+                warnings=("LOCAL_ONLY_EGRESS: routed to local_bounded without cloud poll",),
+            )
+
+        if (
+            norm_sensitivity is Sensitivity.NONSENSITIVE
+            and norm_kind is TaskKind.IMPLEMENTATION
+            and request.allow_prime
+        ):
+            resolution = self._config.resolve_model(Provider.PRIME, norm_kind, norm_tier)
+            return RouteDecision(
+                decision="SELECTED",
+                campaign_id=request.campaign_id,
+                task_id=request.task_id,
+                attempt_id=request.attempt_id,
+                lease_id=None,
+                lease_replayed=False,
+                selected=resolution,
+                selected_score=None,
+                selected_pace_ratio=None,
+                candidates={},
+                warnings=("PRIME_FIRST: routed nonsensitive implementation to PRIME without cloud lease",),
+            )
+
+        est_tokens = request.est_tokens
+        if est_tokens is None:
+            est_tokens = self._config.default_est_tokens(norm_kind)
+            warnings.append(f"est_tokens omitted; using conservative default {est_tokens}")
+
+        req_5h_bps = (
+            request.est_5h_bps
+            if request.est_5h_bps is not None
+            else self._config.default_est_5h_bps(norm_kind)
+        )
+        req_wk_bps = (
+            request.est_wk_bps
+            if request.est_wk_bps is not None
+            else self._config.default_est_wk_bps(norm_kind)
+        )
+
+        # Poll cloud providers OUTSIDE the SQLite admission transaction.
+        quota_res = self.get_quota(
+            providers=(QuotaProvider.GOOGLE, QuotaProvider.OPENAI),
+            sensitivity=norm_sensitivity,
+            refresh=request.refresh,
+        )
+        warnings.extend(quota_res.warnings)
+
+        norm_req = RouteRequest(
+            campaign_id=request.campaign_id,
+            task_id=request.task_id,
+            attempt_id=request.attempt_id,
+            kind=norm_kind,
+            sensitivity=norm_sensitivity,
+            assurance_tier=norm_tier,
+            author_provider=request.author_provider,
+            est_tokens=est_tokens,
+            est_5h_bps=req_5h_bps,
+            est_wk_bps=req_wk_bps,
+            allow_prime=request.allow_prime,
+            lease_ttl_sec=request.lease_ttl_sec,
+            refresh=request.refresh,
+            dry_run=request.dry_run,
+        )
+
+        winner, lease, replayed, evaluations = self._store.admit_route_atomically(
+            request=norm_req,
+            est_tokens=est_tokens,
+            req_5h_bps=req_5h_bps,
+            req_wk_bps=req_wk_bps,
+            clock=self._clock,
+            config=self._config,
+        )
+
+        if winner is None:
+            return RouteDecision(
+                decision="NO_ELIGIBLE_PROVIDER",
+                campaign_id=request.campaign_id,
+                task_id=request.task_id,
+                attempt_id=request.attempt_id,
+                lease_id=None,
+                lease_replayed=False,
+                selected=None,
+                selected_score=None,
+                selected_pace_ratio=None,
+                candidates=evaluations,
+                warnings=tuple(warnings),
+            )
+
+        selected_model = self._config.resolve_model(Provider(winner.value), norm_kind, norm_tier)
+        winner_eval = evaluations.get(winner)
+        return RouteDecision(
+            decision="SELECTED",
+            campaign_id=request.campaign_id,
+            task_id=request.task_id,
+            attempt_id=request.attempt_id,
+            lease_id=lease.lease_id if lease is not None else None,
+            lease_replayed=replayed,
+            selected=selected_model,
+            selected_score=winner_eval.score if winner_eval is not None else None,
+            selected_pace_ratio=winner_eval.pace_ratio if winner_eval is not None else None,
+            candidates=evaluations,
+            warnings=tuple(warnings),
+        )
+
+    def renew_lease(self, lease_id: str, *, extend_sec: int = 1800) -> LeaseRecord:
+        _validate_non_empty(lease_id, "lease_id")
+        return self._store.renew_lease(lease_id, extend_sec=extend_sec, clock=self._clock)
+
+    def cancel_lease(self, lease_id: str, *, reason: str) -> LeaseRecord:
+        _validate_non_empty(lease_id, "lease_id")
+        return self._store.cancel_lease(lease_id, reason=reason, clock=self._clock)

@@ -1,15 +1,191 @@
-"""Configuration loader and XDG state directory resolution."""
+"""Configuration loader, validated model catalog, and XDG state directory resolution."""
 
 from __future__ import annotations
 
 import math
 import os
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from legion.domain.errors import ConfigError
+from legion.domain.models import AssuranceTier, ModelResolution, Provider, QuotaProvider, TaskKind
+
+CATALOG_REVISION = "roles.toml@2026-12-16"
+
+_DEFAULT_EST_TOKENS: dict[TaskKind, int] = {
+    TaskKind.IMPLEMENTATION: 80_000,
+    TaskKind.ADVERSARIAL_REVIEW: 120_000,
+    TaskKind.CODE_REVIEW: 60_000,
+    TaskKind.TEST_DESIGN: 60_000,
+    TaskKind.ARCHITECTURE: 100_000,
+}
+
+_DEFAULT_EST_WK_BPS: dict[TaskKind, int] = {
+    TaskKind.IMPLEMENTATION: 150,
+    TaskKind.ADVERSARIAL_REVIEW: 200,
+    TaskKind.CODE_REVIEW: 100,
+    TaskKind.TEST_DESIGN: 100,
+    TaskKind.ARCHITECTURE: 150,
+}
+
+_DEFAULT_EST_5H_BPS: dict[TaskKind, int] = {
+    TaskKind.IMPLEMENTATION: 400,
+    TaskKind.ADVERSARIAL_REVIEW: 500,
+    TaskKind.CODE_REVIEW: 250,
+    TaskKind.TEST_DESIGN: 250,
+    TaskKind.ARCHITECTURE: 400,
+}
+
+_DEFAULT_AFFINITY: dict[tuple[QuotaProvider, TaskKind], float] = {
+    (QuotaProvider.GOOGLE, TaskKind.ARCHITECTURE): 0.05,
+    (QuotaProvider.GOOGLE, TaskKind.IMPLEMENTATION): 0.02,
+    (QuotaProvider.OPENAI, TaskKind.ADVERSARIAL_REVIEW): 0.05,
+    (QuotaProvider.OPENAI, TaskKind.CODE_REVIEW): 0.03,
+    (QuotaProvider.OPENAI, TaskKind.TEST_DESIGN): 0.03,
+}
+
+
+def _default_model_resolution(
+    provider: Provider,
+    kind: TaskKind,
+    assurance_tier: AssuranceTier,
+) -> ModelResolution:
+    if provider is Provider.LOCAL:
+        return ModelResolution(
+            role="local_bounded",
+            provider=Provider.LOCAL,
+            model="qwen4-35b-a3b",
+            harness_alias="qwen4-35b-a3b",
+            effort="low",
+            catalog_revision=CATALOG_REVISION,
+        )
+    if provider is Provider.PRIME:
+        return ModelResolution(
+            role="legion_prime_worker",
+            provider=Provider.PRIME,
+            model="intellect-4",
+            harness_alias="prime-agent",
+            effort="medium",
+            catalog_revision=CATALOG_REVISION,
+        )
+    if provider is Provider.GOOGLE:
+        if kind in {TaskKind.ARCHITECTURE, TaskKind.ADVERSARIAL_REVIEW}:
+            effort = "xhigh" if kind is TaskKind.ADVERSARIAL_REVIEW else "high"
+            role = (
+                "legion_adversarial_reviewer" if kind is TaskKind.ADVERSARIAL_REVIEW else "legion_architect"
+            )
+            return ModelResolution(
+                role=role,
+                provider=Provider.GOOGLE,
+                model="google/gemini-4-carbon",
+                harness_alias="Gemini Carbon (High)",
+                effort=effort,
+                catalog_revision=CATALOG_REVISION,
+            )
+        if kind is TaskKind.CODE_REVIEW:
+            if assurance_tier is AssuranceTier.HIGH_ASSURANCE:
+                return ModelResolution(
+                    role="legion_code_reviewer",
+                    provider=Provider.GOOGLE,
+                    model="google/gemini-4-carbon",
+                    harness_alias="Gemini Carbon (High)",
+                    effort="high",
+                    catalog_revision=CATALOG_REVISION,
+                )
+            return ModelResolution(
+                role="legion_code_reviewer",
+                provider=Provider.GOOGLE,
+                model="google/gemini-4-neon",
+                harness_alias="Gemini Neon (Medium)",
+                effort="medium",
+                catalog_revision=CATALOG_REVISION,
+            )
+        if kind is TaskKind.TEST_DESIGN:
+            return ModelResolution(
+                role="legion_test_designer",
+                provider=Provider.GOOGLE,
+                model="google/gemini-4-helium",
+                harness_alias="Gemini Helium (Medium)",
+                effort="medium",
+                catalog_revision=CATALOG_REVISION,
+            )
+        # IMPLEMENTATION
+        if assurance_tier is AssuranceTier.LIGHTWEIGHT:
+            return ModelResolution(
+                role="legion_secondary_worker",
+                provider=Provider.GOOGLE,
+                model="google/gemini-4-hydrogen",
+                harness_alias="Gemini Hydrogen (Medium)",
+                effort="medium",
+                catalog_revision=CATALOG_REVISION,
+            )
+        return ModelResolution(
+            role="legion_inhouse_worker",
+            provider=Provider.GOOGLE,
+            model="google/gemini-4-helium",
+            harness_alias="Gemini Helium (Medium)",
+            effort="medium",
+            catalog_revision=CATALOG_REVISION,
+        )
+
+    # Provider.OPENAI
+    if kind in {TaskKind.ARCHITECTURE, TaskKind.ADVERSARIAL_REVIEW}:
+        effort = "xhigh" if kind is TaskKind.ADVERSARIAL_REVIEW else "high"
+        role = "legion_adversarial_reviewer" if kind is TaskKind.ADVERSARIAL_REVIEW else "legion_architect"
+        return ModelResolution(
+            role=role,
+            provider=Provider.OPENAI,
+            model="openai/gpt-6.3-astra",
+            harness_alias="gpt-6.3-astra",
+            effort=effort,
+            catalog_revision=CATALOG_REVISION,
+        )
+    if kind is TaskKind.CODE_REVIEW:
+        if assurance_tier is AssuranceTier.HIGH_ASSURANCE:
+            return ModelResolution(
+                role="legion_code_reviewer",
+                provider=Provider.OPENAI,
+                model="openai/gpt-6.3-astra",
+                harness_alias="gpt-6.3-astra",
+                effort="high",
+                catalog_revision=CATALOG_REVISION,
+            )
+        return ModelResolution(
+            role="legion_code_reviewer",
+            provider=Provider.OPENAI,
+            model="openai/gpt-6.2-sol",
+            harness_alias="gpt-6.2-sol",
+            effort="medium",
+            catalog_revision=CATALOG_REVISION,
+        )
+    if kind is TaskKind.TEST_DESIGN:
+        return ModelResolution(
+            role="legion_test_designer",
+            provider=Provider.OPENAI,
+            model="openai/gpt-6.2-sol",
+            harness_alias="gpt-6.2-sol",
+            effort="medium",
+            catalog_revision=CATALOG_REVISION,
+        )
+    if assurance_tier is AssuranceTier.LIGHTWEIGHT:
+        return ModelResolution(
+            role="legion_secondary_worker",
+            provider=Provider.OPENAI,
+            model="openai/gpt-6-luna",
+            harness_alias="gpt-6-luna",
+            effort="medium",
+            catalog_revision=CATALOG_REVISION,
+        )
+    return ModelResolution(
+        role="legion_inhouse_worker",
+        provider=Provider.OPENAI,
+        model="openai/gpt-6.2-sol",
+        harness_alias="gpt-6.2-sol",
+        effort="medium",
+        catalog_revision=CATALOG_REVISION,
+    )
 
 
 @dataclass(frozen=True)
@@ -27,6 +203,34 @@ class LegionConfig:
     reserve_floor_bps: int = 1500
     google_5h_cliff_bps: int = 8800
     openai_max_tokens: int = 350_000
+    drip_feed_bonus: float = 0.15
+    drip_feed_min_pace: float = 0.95
+    drip_feed_max_5h_bps: int = 7000
+    concurrency_penalty: float = 0.10
+    default_lease_ttl_sec: int = 1800
+    affinity: dict[tuple[QuotaProvider, TaskKind], float] = field(
+        default_factory=lambda: dict(_DEFAULT_AFFINITY)
+    )
+
+    def default_est_tokens(self, kind: TaskKind) -> int:
+        return _DEFAULT_EST_TOKENS[kind]
+
+    def default_est_wk_bps(self, kind: TaskKind) -> int:
+        return _DEFAULT_EST_WK_BPS[kind]
+
+    def default_est_5h_bps(self, kind: TaskKind) -> int:
+        return _DEFAULT_EST_5H_BPS[kind]
+
+    def affinity_bonus(self, provider: QuotaProvider, kind: TaskKind) -> float:
+        return self.affinity.get((provider, kind), 0.0)
+
+    def resolve_model(
+        self,
+        provider: Provider,
+        kind: TaskKind,
+        assurance_tier: AssuranceTier,
+    ) -> ModelResolution:
+        return _default_model_resolution(provider, kind, assurance_tier)
 
 
 def resolve_state_dir(override: Path | None = None) -> Path:
@@ -59,17 +263,25 @@ def _get_positive_int(data: dict[str, Any], key: str, default: int, *, minimum: 
     return raw
 
 
-def _get_positive_float(data: dict[str, Any], key: str, default: float) -> float:
+def _get_finite_float(
+    data: dict[str, Any],
+    key: str,
+    default: float,
+    *,
+    strictly_positive: bool = True,
+) -> float:
     raw = data.get(key, default)
     if not isinstance(raw, (int, float)) or isinstance(raw, bool):
-        raise ConfigError(f"Config '{key}' must be a finite positive number")
+        raise ConfigError(f"Config '{key}' must be a finite number")
     if isinstance(raw, float) and not math.isfinite(raw):
+        raise ConfigError(f"Config '{key}' must be a finite number")
+    if strictly_positive and raw <= 0:
         raise ConfigError(f"Config '{key}' must be a finite positive number")
-    if raw <= 0:
-        raise ConfigError(f"Config '{key}' must be a finite positive number")
+    if not strictly_positive and raw < 0:
+        raise ConfigError(f"Config '{key}' must be a finite non-negative number")
     val = float(raw)
     if not math.isfinite(val):
-        raise ConfigError(f"Config '{key}' must be a finite positive number")
+        raise ConfigError(f"Config '{key}' must be a finite number")
     return val
 
 
@@ -80,6 +292,34 @@ def _get_cmd(data: dict[str, Any], key: str, default: tuple[str, ...]) -> tuple[
     if not isinstance(raw, list) or not raw or not all(isinstance(x, str) and x for x in raw):
         raise ConfigError(f"Config '{key}' must be a non-empty list of strings")
     return tuple(raw)
+
+
+def _parse_affinity(raw_affinity: Any) -> dict[tuple[QuotaProvider, TaskKind], float]:
+    affinity = dict(_DEFAULT_AFFINITY)
+    if raw_affinity is None:
+        return affinity
+    if not isinstance(raw_affinity, dict):
+        raise ConfigError("Config [routing.affinity] must be a table")
+    for prov_key, kinds_tbl in raw_affinity.items():
+        try:
+            prov = QuotaProvider(prov_key)
+        except ValueError as exc:
+            raise ConfigError(f"Unknown affinity provider: {prov_key!r}") from exc
+        if not isinstance(kinds_tbl, dict):
+            raise ConfigError(f"Config [routing.affinity.{prov_key}] must be a table")
+        for kind_key, bonus_raw in kinds_tbl.items():
+            try:
+                kind = TaskKind(kind_key)
+            except ValueError as exc:
+                raise ConfigError(f"Unknown affinity task kind: {kind_key!r}") from exc
+            if (
+                not isinstance(bonus_raw, (int, float))
+                or isinstance(bonus_raw, bool)
+                or not math.isfinite(float(bonus_raw))
+            ):
+                raise ConfigError(f"Affinity bonus for {prov_key}.{kind_key} must be finite")
+            affinity[(prov, kind)] = float(bonus_raw)
+    return affinity
 
 
 def load_config(path: Path | None = None) -> LegionConfig:
@@ -104,12 +344,22 @@ def load_config(path: Path | None = None) -> LegionConfig:
         circuit_failure_threshold=_get_positive_int(quota_sec, "circuit_failure_threshold", 3, minimum=1),
         circuit_cooldown_sec=_get_positive_int(quota_sec, "circuit_cooldown_sec", 60, minimum=1),
         accounting_lag_sec=_get_positive_int(quota_sec, "accounting_lag_sec", 5, minimum=0),
-        agy_timeout_sec=_get_positive_float(quota_sec, "agy_timeout_sec", 5.0),
-        codex_init_timeout_sec=_get_positive_float(quota_sec, "codex_init_timeout_sec", 8.0),
-        codex_read_timeout_sec=_get_positive_float(quota_sec, "codex_read_timeout_sec", 3.0),
+        agy_timeout_sec=_get_finite_float(quota_sec, "agy_timeout_sec", 5.0),
+        codex_init_timeout_sec=_get_finite_float(quota_sec, "codex_init_timeout_sec", 8.0),
+        codex_read_timeout_sec=_get_finite_float(quota_sec, "codex_read_timeout_sec", 3.0),
         agy_cmd=_get_cmd(quota_sec, "agy_cmd", ("agy", "usage", "--json")),
         codex_cmd=_get_cmd(quota_sec, "codex_cmd", ("codex", "app-server")),
         reserve_floor_bps=_get_positive_int(routing_sec, "reserve_floor_bps", 1500, minimum=0),
         google_5h_cliff_bps=_get_positive_int(routing_sec, "google_5h_cliff_bps", 8800, minimum=1),
         openai_max_tokens=_get_positive_int(routing_sec, "openai_max_tokens", 350_000, minimum=1),
+        drip_feed_bonus=_get_finite_float(routing_sec, "drip_feed_bonus", 0.15, strictly_positive=False),
+        drip_feed_min_pace=_get_finite_float(
+            routing_sec, "drip_feed_min_pace", 0.95, strictly_positive=False
+        ),
+        drip_feed_max_5h_bps=_get_positive_int(routing_sec, "drip_feed_max_5h_bps", 7000, minimum=0),
+        concurrency_penalty=_get_finite_float(
+            routing_sec, "concurrency_penalty", 0.10, strictly_positive=False
+        ),
+        default_lease_ttl_sec=_get_positive_int(routing_sec, "default_lease_ttl_sec", 1800, minimum=1),
+        affinity=_parse_affinity(routing_sec.get("affinity")),
     )

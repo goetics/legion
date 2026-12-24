@@ -2,23 +2,60 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import sqlite3
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from legion.config import LegionConfig
 from legion.domain.errors import InvalidInputError, StorageError
 from legion.domain.models import (
+    CandidateEvaluation,
+    Clock,
+    LeaseRecord,
     LeaseState,
     Provider,
     ProviderQuotaSnapshot,
     QuotaProvider,
     QuotaStatus,
+    RouteRequest,
     format_utc,
     parse_utc,
 )
+from legion.routing.constraints import InflightLoad
+from legion.routing.scoring import evaluate_and_select
+
+MAX_LEASE_TTL_SEC = 7 * 86_400  # 7 days upper bound prevents timedelta OverflowError
+
+
+def compute_request_fingerprint(
+    request: RouteRequest,
+    *,
+    est_tokens: int,
+    req_5h_bps: int,
+    req_wk_bps: int,
+) -> str:
+    canonical = json.dumps(
+        {
+            "kind": request.kind.value,
+            "sensitivity": request.sensitivity.value,
+            "assurance_tier": request.assurance_tier.value,
+            "author_provider": request.author_provider.value if request.author_provider else None,
+            "est_tokens": est_tokens,
+            "req_5h_bps": req_5h_bps,
+            "req_wk_bps": req_wk_bps,
+            "allow_prime": request.allow_prime,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS provider_state (
@@ -50,6 +87,7 @@ CREATE TABLE IF NOT EXISTS leases (
     completed_at_utc TEXT,
     released_at_utc TEXT,
     cancel_reason TEXT,
+    request_fingerprint TEXT NOT NULL DEFAULT '',
     UNIQUE(campaign_id, task_id, attempt_id)
 );
 
@@ -149,6 +187,9 @@ class CoordStore:
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
             with self._connect() as conn:
                 conn.executescript(_SCHEMA_SQL)
+                cols = {r["name"] for r in conn.execute("PRAGMA table_info(leases)").fetchall()}
+                if "request_fingerprint" not in cols:
+                    conn.execute("ALTER TABLE leases ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT ''")
         except (OSError, sqlite3.Error) as exc:
             raise StorageError(f"Failed initializing coordination database {db_path}: {exc}") from exc
 
@@ -418,6 +459,7 @@ class CoordStore:
         completed_at_utc: datetime,
     ) -> LeaseState | None:
         with self._write_tx() as conn:
+            self._expire_overdue_leases_tx(conn, completed_at_utc)
             row = conn.execute(
                 """
                 SELECT campaign_id, task_id, attempt_id, provider, state
@@ -446,3 +488,240 @@ class CoordStore:
                 )
                 return LeaseState.PENDING_POLL_RELEASE
             return current
+
+    def _row_to_lease(self, row: sqlite3.Row) -> LeaseRecord:
+        return LeaseRecord(
+            lease_id=str(row["lease_id"]),
+            campaign_id=str(row["campaign_id"]),
+            task_id=str(row["task_id"]),
+            attempt_id=str(row["attempt_id"]),
+            provider=QuotaProvider(row["provider"]),
+            est_5h_bps=int(row["est_5h_bps"]),
+            est_wk_bps=int(row["est_wk_bps"]),
+            state=LeaseState(row["state"]),
+            created_at_utc=parse_utc(row["created_at_utc"]),
+            expires_at_utc=parse_utc(row["expires_at_utc"]),
+            completed_at_utc=parse_utc(row["completed_at_utc"]) if row["completed_at_utc"] else None,
+            released_at_utc=parse_utc(row["released_at_utc"]) if row["released_at_utc"] else None,
+            cancel_reason=str(row["cancel_reason"]) if row["cancel_reason"] is not None else None,
+        )
+
+    def _expire_overdue_leases_tx(self, conn: sqlite3.Connection, now_utc: datetime) -> int:
+        # Crash-recovery TTL expiry applies to ACTIVE leases only; PENDING_POLL_RELEASE
+        # leases remain accounted until a qualifying post-completion poll observes them.
+        rows = conn.execute(
+            "SELECT lease_id, expires_at_utc FROM leases WHERE state = ?",
+            (LeaseState.ACTIVE.value,),
+        ).fetchall()
+        expired = 0
+        now_str = format_utc(now_utc)
+        for row in rows:
+            if parse_utc(row["expires_at_utc"]) <= now_utc:
+                conn.execute(
+                    "UPDATE leases SET state = ?, released_at_utc = ? WHERE lease_id = ?",
+                    (LeaseState.EXPIRED.value, now_str, row["lease_id"]),
+                )
+                expired += 1
+        return expired
+
+    def admit_route_atomically(
+        self,
+        *,
+        request: RouteRequest,
+        est_tokens: int,
+        req_5h_bps: int,
+        req_wk_bps: int,
+        clock: Clock,
+        config: LegionConfig,
+    ) -> tuple[QuotaProvider | None, LeaseRecord | None, bool, dict[QuotaProvider, CandidateEvaluation]]:
+        """Atomically expire stale leases, check idempotency, evaluate constraints, and insert lease."""
+        fingerprint = compute_request_fingerprint(
+            request,
+            est_tokens=est_tokens,
+            req_5h_bps=req_5h_bps,
+            req_wk_bps=req_wk_bps,
+        )
+        with self._write_tx() as conn:
+            now_utc = clock.now_utc()
+            self._expire_overdue_leases_tx(conn, now_utc)
+
+            existing = conn.execute(
+                """
+                SELECT * FROM leases
+                WHERE campaign_id = ? AND task_id = ? AND attempt_id = ?
+                """,
+                (request.campaign_id, request.task_id, request.attempt_id),
+            ).fetchone()
+            if existing is not None:
+                lease = self._row_to_lease(existing)
+                stored_fp = str(existing["request_fingerprint"])
+                if (
+                    lease.state in {LeaseState.ACTIVE, LeaseState.PENDING_POLL_RELEASE}
+                    and stored_fp == fingerprint
+                ):
+                    return lease.provider, lease, True, {}
+                raise InvalidInputError(
+                    f"Conflicting or terminal lease replay for "
+                    f"({request.campaign_id}, {request.task_id}, {request.attempt_id}): "
+                    f"existing state={lease.state.value}"
+                )
+
+            snapshots: dict[QuotaProvider, ProviderQuotaSnapshot | None] = {}
+            for provider in (QuotaProvider.GOOGLE, QuotaProvider.OPENAI):
+                row = conn.execute(
+                    "SELECT * FROM provider_state WHERE provider = ?",
+                    (provider.value,),
+                ).fetchone()
+                if row is None:
+                    snapshots[provider] = None
+                else:
+                    snap, _ = _row_to_snapshot(
+                        row,
+                        now_utc=now_utc,
+                        cache_ttl_sec=config.cache_ttl_sec,
+                        max_stale_sec=config.max_stale_sec,
+                        circuit_open=_is_circuit_open(row, now_utc),
+                    )
+                    snapshots[provider] = snap
+
+            # Concurrency penalty counts ONLY ACTIVE leases; quota sums BOTH active & pending.
+            inflight_by_provider: dict[QuotaProvider, InflightLoad] = {}
+            for provider in (QuotaProvider.GOOGLE, QuotaProvider.OPENAI):
+                agg = conn.execute(
+                    """
+                    SELECT
+                        COALESCE(SUM(CASE WHEN state = ? THEN 1 ELSE 0 END), 0) AS active_cnt,
+                        COALESCE(SUM(est_5h_bps), 0) AS sum_5h,
+                        COALESCE(SUM(est_wk_bps), 0) AS sum_wk
+                    FROM leases
+                    WHERE provider = ? AND state IN (?, ?)
+                    """,
+                    (
+                        LeaseState.ACTIVE.value,
+                        provider.value,
+                        LeaseState.ACTIVE.value,
+                        LeaseState.PENDING_POLL_RELEASE.value,
+                    ),
+                ).fetchone()
+                inflight_by_provider[provider] = InflightLoad(
+                    active_leases=int(agg["active_cnt"]),
+                    inflight_5h_bps=int(agg["sum_5h"]),
+                    inflight_wk_bps=int(agg["sum_wk"]),
+                )
+
+            winner, evaluations = evaluate_and_select(
+                request=request,
+                snapshots=snapshots,
+                inflight_by_provider=inflight_by_provider,
+                est_tokens=est_tokens,
+                req_5h_bps=req_5h_bps,
+                req_wk_bps=req_wk_bps,
+                now_utc=now_utc,
+                config=config,
+            )
+
+            if winner is None or request.dry_run:
+                return winner, None, False, evaluations
+
+            lease_id = f"lease_{uuid.uuid4().hex[:16]}"
+            expires_at = now_utc + timedelta(seconds=request.lease_ttl_sec)
+            conn.execute(
+                """
+                INSERT INTO leases (
+                    lease_id, campaign_id, task_id, attempt_id, provider,
+                    est_5h_bps, est_wk_bps, state, created_at_utc, expires_at_utc,
+                    request_fingerprint
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    lease_id,
+                    request.campaign_id,
+                    request.task_id,
+                    request.attempt_id,
+                    winner.value,
+                    req_5h_bps,
+                    req_wk_bps,
+                    LeaseState.ACTIVE.value,
+                    format_utc(now_utc),
+                    format_utc(expires_at),
+                    fingerprint,
+                ),
+            )
+            created_lease = LeaseRecord(
+                lease_id=lease_id,
+                campaign_id=request.campaign_id,
+                task_id=request.task_id,
+                attempt_id=request.attempt_id,
+                provider=winner,
+                est_5h_bps=req_5h_bps,
+                est_wk_bps=req_wk_bps,
+                state=LeaseState.ACTIVE,
+                created_at_utc=now_utc,
+                expires_at_utc=expires_at,
+            )
+            return winner, created_lease, False, evaluations
+
+    def renew_lease(self, lease_id: str, *, extend_sec: int, clock: Clock) -> LeaseRecord:
+        if extend_sec <= 0 or extend_sec > MAX_LEASE_TTL_SEC:
+            raise InvalidInputError(f"extend_sec must be in [1, {MAX_LEASE_TTL_SEC}], got {extend_sec}")
+        error_msg: str | None = None
+        result: LeaseRecord | None = None
+        with self._write_tx() as conn:
+            now_utc = clock.now_utc()
+            self._expire_overdue_leases_tx(conn, now_utc)
+            row = conn.execute("SELECT * FROM leases WHERE lease_id = ?", (lease_id,)).fetchone()
+            if row is None:
+                error_msg = f"Lease not found: {lease_id!r}"
+            else:
+                lease = self._row_to_lease(row)
+                if lease.state is not LeaseState.ACTIVE:
+                    error_msg = f"Cannot renew lease {lease_id!r} in state {lease.state.value!r}"
+                else:
+                    new_expires = max(lease.expires_at_utc, now_utc) + timedelta(seconds=extend_sec)
+                    conn.execute(
+                        "UPDATE leases SET expires_at_utc = ? WHERE lease_id = ?",
+                        (format_utc(new_expires), lease_id),
+                    )
+                    updated = conn.execute("SELECT * FROM leases WHERE lease_id = ?", (lease_id,)).fetchone()
+                    if updated is None:
+                        raise StorageError(f"Lease vanished during renew: {lease_id!r}")
+                    result = self._row_to_lease(updated)
+        if error_msg is not None:
+            raise InvalidInputError(error_msg)
+        if result is None:
+            raise StorageError(f"Unexpected empty renew result for {lease_id!r}")
+        return result
+
+    def cancel_lease(self, lease_id: str, *, reason: str, clock: Clock) -> LeaseRecord:
+        if not reason.strip():
+            raise InvalidInputError("cancel reason must be non-empty")
+        error_msg: str | None = None
+        result: LeaseRecord | None = None
+        with self._write_tx() as conn:
+            now_utc = clock.now_utc()
+            self._expire_overdue_leases_tx(conn, now_utc)
+            row = conn.execute("SELECT * FROM leases WHERE lease_id = ?", (lease_id,)).fetchone()
+            if row is None:
+                error_msg = f"Lease not found: {lease_id!r}"
+            else:
+                lease = self._row_to_lease(row)
+                if lease.state not in {LeaseState.ACTIVE, LeaseState.PENDING_POLL_RELEASE}:
+                    error_msg = f"Cannot cancel lease {lease_id!r} in terminal state {lease.state.value!r}"
+                else:
+                    conn.execute(
+                        """
+                        UPDATE leases
+                        SET state = ?, released_at_utc = ?, cancel_reason = ?
+                        WHERE lease_id = ?
+                        """,
+                        (LeaseState.CANCELLED.value, format_utc(now_utc), reason.strip(), lease_id),
+                    )
+                    updated = conn.execute("SELECT * FROM leases WHERE lease_id = ?", (lease_id,)).fetchone()
+                    if updated is None:
+                        raise StorageError(f"Lease vanished during cancel: {lease_id!r}")
+                    result = self._row_to_lease(updated)
+        if error_msg is not None:
+            raise InvalidInputError(error_msg)
+        if result is None:
+            raise StorageError(f"Unexpected empty cancel result for {lease_id!r}")
+        return result

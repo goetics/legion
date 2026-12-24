@@ -13,6 +13,7 @@ from typing import Any, NoReturn
 from legion.config import load_config, resolve_state_dir
 from legion.domain.errors import (
     EXIT_INVALID_INPUT,
+    EXIT_NO_ELIGIBLE_PROVIDER,
     EXIT_OK,
     EXIT_QUOTA_UNAVAILABLE,
     InvalidInputError,
@@ -20,11 +21,14 @@ from legion.domain.errors import (
 )
 from legion.domain.models import (
     SCHEMA_VERSION,
+    AssuranceTier,
     AttemptEvent,
     MeasurementStatus,
     Outcome,
     Provider,
     QuotaProvider,
+    RouteDecision,
+    RouteRequest,
     Sensitivity,
     SystemClock,
     TaskEvent,
@@ -141,6 +145,54 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_record.add_argument("--final-model", default=None, help="Final accepted model (nullable)")
 
+    p_route = sub.add_parser("route", parents=[sub_common], help="Select optimal provider and acquire lease")
+    p_route.add_argument("--campaign-id", required=True, help="Campaign identifier")
+    p_route.add_argument("--task-id", required=True, help="Task identifier")
+    p_route.add_argument("--attempt-id", required=True, help="Attempt identifier (idempotency key)")
+    p_route.add_argument("--kind", choices=[k.value for k in TaskKind], required=True, help="Task kind")
+    p_route.add_argument(
+        "--sensitivity",
+        choices=[s.value for s in Sensitivity],
+        required=True,
+        help="Campaign sensitivity tier",
+    )
+    p_route.add_argument(
+        "--assurance-tier",
+        choices=[t.value for t in AssuranceTier],
+        default=AssuranceTier.STANDARD.value,
+        help="Assurance tier (default: standard)",
+    )
+    p_route.add_argument(
+        "--author-provider",
+        choices=[p.value for p in Provider] + ["none"],
+        default="none",
+        help="Author provider (required for ADVERSARIAL_REVIEW and high-assurance CODE_REVIEW)",
+    )
+    p_route.add_argument("--est-tokens", type=int, default=None, help="Estimated total context tokens")
+    p_route.add_argument("--est-5h-bps", type=int, default=None, help="Estimated 5h quota cost in bps")
+    p_route.add_argument("--est-wk-bps", type=int, default=None, help="Estimated weekly quota cost in bps")
+    p_route.add_argument(
+        "--exclude-prime",
+        action="store_true",
+        default=False,
+        help="Exclude PRIME even on nonsensitive implementation (e.g. after PRIME strike/outage)",
+    )
+    p_route.add_argument("--lease-ttl", type=int, default=None, help="Lease TTL in seconds (default: 1800)")
+    p_route.add_argument("--refresh", action="store_true", default=False, help="Force live quota refresh")
+    p_route.add_argument(
+        "--dry-run", action="store_true", default=False, help="Evaluate without acquiring a lease"
+    )
+
+    p_lease = sub.add_parser("lease", parents=[sub_common], help="Renew or cancel active in-flight leases")
+    lease_sub = p_lease.add_subparsers(dest="lease_action", required=True)
+    p_renew = lease_sub.add_parser("renew", parents=[sub_common], help="Extend an active lease TTL")
+    p_renew.add_argument("--lease-id", required=True, help="Lease ID to renew")
+    p_renew.add_argument("--extend-sec", type=int, default=1800, help="Seconds to extend TTL")
+
+    p_cancel = lease_sub.add_parser("cancel", parents=[sub_common], help="Cancel an active/pending lease")
+    p_cancel.add_argument("--lease-id", required=True, help="Lease ID to cancel")
+    p_cancel.add_argument("--reason", required=True, help="Cancellation reason")
+
     return parser
 
 
@@ -173,6 +225,66 @@ def _render_quota_text(result: QuotaResult) -> None:
 def _render_record_text(result: RecordResult) -> None:
     lease_str = result.lease_state.value if result.lease_state is not None else "none"
     print(f"Recorded {result.event} {result.event_id} -> {result.log_path} (lease={lease_str})")
+
+
+def _render_route_text(decision: RouteDecision) -> None:
+    if decision.selected is not None:
+        sel = decision.selected
+        print(
+            f"{decision.decision}: provider={sel.provider.value} model={sel.model} "
+            f"alias={sel.harness_alias!r} effort={sel.effort} lease={decision.lease_id or 'none'}"
+        )
+    else:
+        print(f"{decision.decision}: no eligible provider")
+        for prov, cand in decision.candidates.items():
+            print(f"  {prov.value:<7} excluded={','.join(cand.excluded_reasons)}")
+    for warning in decision.warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+
+
+def _run_route(service: LegionService, args: argparse.Namespace, default_ttl: int) -> int:
+    author = None if args.author_provider == "none" else Provider(args.author_provider)
+    req = RouteRequest(
+        campaign_id=args.campaign_id,
+        task_id=args.task_id,
+        attempt_id=args.attempt_id,
+        kind=TaskKind(args.kind),
+        sensitivity=Sensitivity(args.sensitivity),
+        assurance_tier=AssuranceTier(args.assurance_tier),
+        author_provider=author,
+        est_tokens=args.est_tokens,
+        est_5h_bps=args.est_5h_bps,
+        est_wk_bps=args.est_wk_bps,
+        allow_prime=not bool(args.exclude_prime),
+        lease_ttl_sec=args.lease_ttl if args.lease_ttl is not None else default_ttl,
+        refresh=bool(args.refresh),
+        dry_run=bool(args.dry_run),
+    )
+    decision = service.route(req)
+    if args.as_json:
+        _print_json(decision.to_dict())
+    else:
+        _render_route_text(decision)
+    if decision.selected is not None:
+        return EXIT_OK
+    return EXIT_QUOTA_UNAVAILABLE if decision.all_quota_unavailable else EXIT_NO_ELIGIBLE_PROVIDER
+
+
+def _run_lease(service: LegionService, args: argparse.Namespace) -> int:
+    if args.lease_action == "renew":
+        lease = service.renew_lease(args.lease_id, extend_sec=args.extend_sec)
+    elif args.lease_action == "cancel":
+        lease = service.cancel_lease(args.lease_id, reason=args.reason)
+    else:
+        raise InvalidInputError(f"Unsupported lease action: {args.lease_action}")
+    if args.as_json:
+        _print_json({"schema_version": SCHEMA_VERSION, "lease": lease.to_dict()})
+    else:
+        print(
+            f"Lease {lease.lease_id}: state={lease.state.value} "
+            f"provider={lease.provider.value} expires={format_utc(lease.expires_at_utc)}"
+        )
+    return EXIT_OK
 
 
 def _run_quota(service: LegionService, args: argparse.Namespace) -> int:
@@ -311,6 +423,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_quota(service, args)
         if args.command == "record":
             return _run_record(service, args, clock)
+        if args.command == "route":
+            return _run_route(service, args, config.default_lease_ttl_sec)
+        if args.command == "lease":
+            return _run_lease(service, args)
         raise InvalidInputError(f"Unsupported command: {args.command}")
     except LegionError as exc:
         if args.as_json:

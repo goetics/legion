@@ -277,6 +277,159 @@ class AttemptEvent:
 
 
 @dataclass(frozen=True)
+class ModelResolution:
+    role: str
+    provider: Provider
+    model: str
+    harness_alias: str
+    effort: str
+    catalog_revision: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "role": self.role,
+            "provider": self.provider.value,
+            "model": self.model,
+            "harness_alias": self.harness_alias,
+            "effort": self.effort,
+            "catalog_revision": self.catalog_revision,
+        }
+
+
+@dataclass(frozen=True)
+class LeaseRecord:
+    lease_id: str
+    campaign_id: str
+    task_id: str
+    attempt_id: str
+    provider: QuotaProvider
+    est_5h_bps: int
+    est_wk_bps: int
+    state: LeaseState
+    created_at_utc: datetime
+    expires_at_utc: datetime
+    completed_at_utc: datetime | None = None
+    released_at_utc: datetime | None = None
+    cancel_reason: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "lease_id": self.lease_id,
+            "campaign_id": self.campaign_id,
+            "task_id": self.task_id,
+            "attempt_id": self.attempt_id,
+            "provider": self.provider.value,
+            "est_5h_bps": self.est_5h_bps,
+            "est_wk_bps": self.est_wk_bps,
+            "state": self.state.value,
+            "created_at_utc": format_utc(self.created_at_utc),
+            "expires_at_utc": format_utc(self.expires_at_utc),
+            "completed_at_utc": (
+                format_utc(self.completed_at_utc) if self.completed_at_utc is not None else None
+            ),
+            "released_at_utc": (
+                format_utc(self.released_at_utc) if self.released_at_utc is not None else None
+            ),
+            "cancel_reason": self.cancel_reason,
+        }
+
+
+@dataclass(frozen=True)
+class RouteRequest:
+    campaign_id: str
+    task_id: str
+    attempt_id: str
+    kind: TaskKind
+    sensitivity: Sensitivity
+    assurance_tier: AssuranceTier = AssuranceTier.STANDARD
+    author_provider: Provider | None = None
+    est_tokens: int | None = None
+    est_5h_bps: int | None = None
+    est_wk_bps: int | None = None
+    allow_prime: bool = True
+    lease_ttl_sec: int = 1800
+    refresh: bool = False
+    dry_run: bool = False
+
+
+@dataclass(frozen=True)
+class CandidateEvaluation:
+    provider: QuotaProvider
+    eligible: bool
+    excluded_reasons: tuple[str, ...]
+    score: float | None
+    pace_ratio: float | None
+    used_wk_bps: int | None
+    used_5h_bps: int | None
+    inflight_wk_bps: int
+    inflight_5h_bps: int
+    active_leases: int
+    projected_rem_wk_bps: int | None
+    projected_used_5h_bps: int | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "eligible": self.eligible,
+            "excluded_reasons": list(self.excluded_reasons),
+            "score": round(self.score, 4) if self.score is not None else None,
+            "pace_ratio": round(self.pace_ratio, 4) if self.pace_ratio is not None else None,
+            "used_wk_bps": self.used_wk_bps,
+            "used_5h_bps": self.used_5h_bps,
+            "inflight_wk_bps": self.inflight_wk_bps,
+            "inflight_5h_bps": self.inflight_5h_bps,
+            "active_leases": self.active_leases,
+            "projected_rem_wk_bps": self.projected_rem_wk_bps,
+            "projected_used_5h_bps": self.projected_used_5h_bps,
+        }
+
+
+@dataclass(frozen=True)
+class RouteDecision:
+    decision: str
+    campaign_id: str
+    task_id: str
+    attempt_id: str
+    lease_id: str | None
+    lease_replayed: bool
+    selected: ModelResolution | None
+    selected_score: float | None
+    selected_pace_ratio: float | None
+    candidates: dict[QuotaProvider, CandidateEvaluation]
+    warnings: tuple[str, ...] = ()
+
+    @property
+    def all_quota_unavailable(self) -> bool:
+        return (
+            self.selected is None
+            and bool(self.candidates)
+            and all("QUOTA_UNAVAILABLE" in c.excluded_reasons for c in self.candidates.values())
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        sel_dict: dict[str, Any] | None = None
+        if self.selected is not None:
+            sel_dict = {
+                **self.selected.to_dict(),
+                "score": round(self.selected_score, 4) if self.selected_score is not None else None,
+                "pace_ratio": (
+                    round(self.selected_pace_ratio, 4) if self.selected_pace_ratio is not None else None
+                ),
+            }
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "decision": self.decision,
+            "campaign_id": self.campaign_id,
+            "task_id": self.task_id,
+            "attempt_id": self.attempt_id,
+            "lease_id": self.lease_id,
+            "lease_replayed": self.lease_replayed,
+            "selected": sel_dict,
+            "candidates": {p.value: c.to_dict() for p, c in self.candidates.items()},
+            "warnings": list(self.warnings),
+        }
+
+
+@dataclass(frozen=True)
 class TaskEvent:
     event_id: str
     recorded_at_utc: datetime
