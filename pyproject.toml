@@ -1,7 +1,7 @@
 [project]
 name = "legion"
 version = "0.1.0"
-description = "Quota-aware router, in-flight lease tracker, and telemetry CLI for multi-agent campaigns"
+description = "Quota-aware routing, atomic leases, and DuckDB telemetry for multi-agent coding swarms."
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
