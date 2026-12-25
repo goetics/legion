@@ -1,0 +1,89 @@
+{
+  "request_shape": {
+    "endpoint": "POST https://openrouter.ai/api/v1/decisions",
+    "model": "google/gemini-decision-2",
+    "provider": {
+      "data_collection": "deny"
+    },
+    "state": {
+      "exit_code": 0,
+      "tests_passed": 12,
+      "tests_failed": 0,
+      "summary": "All unit tests passed."
+    },
+    "questions": {
+      "is_green": {
+        "type": "noul",
+        "instructions": "Determine whether the test run succeeded.",
+        "true_criteria": "exit_code is 0 and tests_failed is 0.",
+        "false_criteria": "exit_code is non-zero or any test failed."
+      },
+      "next_action": {
+        "type": "choice",
+        "instructions": "Select the next workflow action based on the test result.",
+        "criteria": {
+          "merge": "All tests passed cleanly with exit_code 0.",
+          "retry": "Tests failed and need a retry.",
+          "other": "None of the above or insufficient information."
+        }
+      },
+      "readiness": {
+        "type": "score",
+        "instructions": "Rate merge readiness from low to high.",
+        "criteria": [
+          "not_ready",
+          "needs_review",
+          "ready"
+        ]
+      }
+    }
+  },
+  "response": {
+    "id": "dec-REDACTED",
+    "model": "google/gemini-decision-2-20261215",
+    "provider": "Google AI Studio",
+    "answers": {
+      "readiness": {
+        "type": "score",
+        "score": 1.605354386985101,
+        "legend": {
+          "0": "not_ready",
+          "1": "needs_review",
+          "2": "ready"
+        },
+        "probabilities": {
+          "0": 0.01776104558410081,
+          "1": 0.35912352184669727,
+          "2": 0.6231154325692019
+        },
+        "confidence": 0.5081804562693668
+      },
+      "is_green": {
+        "type": "noul",
+        "noul": 0.9943470152135432,
+        "confidence": 0.9943470152135432
+      },
+      "next_action": {
+        "type": "choice",
+        "choice": "merge",
+        "probabilities": {
+          "merge": 0.9773016108897676,
+          "other": 0.015044392748718174,
+          "retry": 0.007653996361514215
+        },
+        "confidence": 0.9773016108897676
+      }
+    },
+    "usage": {
+      "input_tokens": 249,
+      "output_tokens": 0,
+      "cost": 2.49e-05,
+      "is_byok": false,
+      "cost_details": {
+        "upstream_inference_cost": 2.49e-05,
+        "upstream_inference_prompt_cost": 2.49e-05,
+        "upstream_inference_completions_cost": 0
+      }
+    }
+  }
+}
