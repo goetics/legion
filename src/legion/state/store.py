@@ -13,17 +13,21 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from legion.config import LegionConfig
-from legion.domain.errors import InvalidInputError, StorageError
+from legion.domain.errors import ExecPolicyError, InvalidInputError, StorageError
 from legion.domain.models import (
     CandidateEvaluation,
     Clock,
+    DispatchRecord,
+    DispatchState,
     LeaseRecord,
     LeaseState,
+    ModelResolution,
     Provider,
     ProviderQuotaSnapshot,
     QuotaProvider,
     QuotaStatus,
     RouteRequest,
+    TaskKind,
     format_utc,
     parse_utc,
 )
@@ -92,6 +96,31 @@ CREATE TABLE IF NOT EXISTS leases (
 );
 
 CREATE INDEX IF NOT EXISTS idx_leases_provider_state ON leases(provider, state);
+
+CREATE TABLE IF NOT EXISTS dispatches (
+    dispatch_id TEXT PRIMARY KEY,
+    lease_id TEXT UNIQUE,
+    campaign_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    attempt_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    harness_alias TEXT NOT NULL,
+    role TEXT NOT NULL,
+    effort TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at_utc TEXT NOT NULL,
+    started_at_utc TEXT,
+    finished_at_utc TEXT,
+    exit_code INTEGER,
+    duration_sec REAL,
+    cmd_basename TEXT,
+    request_fingerprint TEXT NOT NULL DEFAULT '',
+    UNIQUE(campaign_id, task_id, attempt_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_dispatches_lease_id ON dispatches(lease_id);
 """
 
 
@@ -533,7 +562,13 @@ class CoordStore:
         req_wk_bps: int,
         clock: Clock,
         config: LegionConfig,
-    ) -> tuple[QuotaProvider | None, LeaseRecord | None, bool, dict[QuotaProvider, CandidateEvaluation]]:
+    ) -> tuple[
+        QuotaProvider | None,
+        LeaseRecord | None,
+        str | None,
+        bool,
+        dict[QuotaProvider, CandidateEvaluation],
+    ]:
         """Atomically expire stale leases, check idempotency, evaluate constraints, and insert lease."""
         fingerprint = compute_request_fingerprint(
             request,
@@ -559,7 +594,12 @@ class CoordStore:
                     lease.state in {LeaseState.ACTIVE, LeaseState.PENDING_POLL_RELEASE}
                     and stored_fp == fingerprint
                 ):
-                    return lease.provider, lease, True, {}
+                    disp_row = conn.execute(
+                        "SELECT dispatch_id FROM dispatches WHERE lease_id = ?",
+                        (lease.lease_id,),
+                    ).fetchone()
+                    disp_id = str(disp_row["dispatch_id"]) if disp_row is not None else None
+                    return lease.provider, lease, disp_id, True, {}
                 raise InvalidInputError(
                     f"Conflicting or terminal lease replay for "
                     f"({request.campaign_id}, {request.task_id}, {request.attempt_id}): "
@@ -621,10 +661,13 @@ class CoordStore:
             )
 
             if winner is None or request.dry_run:
-                return winner, None, False, evaluations
+                return winner, None, None, False, evaluations
 
             lease_id = f"lease_{uuid.uuid4().hex[:16]}"
+            dispatch_id = f"disp_{uuid.uuid4().hex[:16]}"
             expires_at = now_utc + timedelta(seconds=request.lease_ttl_sec)
+            now_str = format_utc(now_utc)
+            resolution = config.resolve_model(Provider(winner.value), request.kind, request.assurance_tier)
             conn.execute(
                 """
                 INSERT INTO leases (
@@ -642,8 +685,33 @@ class CoordStore:
                     req_5h_bps,
                     req_wk_bps,
                     LeaseState.ACTIVE.value,
-                    format_utc(now_utc),
+                    now_str,
                     format_utc(expires_at),
+                    fingerprint,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO dispatches (
+                    dispatch_id, lease_id, campaign_id, task_id, attempt_id,
+                    kind, provider, model, harness_alias, role, effort,
+                    state, created_at_utc, request_fingerprint
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    dispatch_id,
+                    lease_id,
+                    request.campaign_id,
+                    request.task_id,
+                    request.attempt_id,
+                    request.kind.value,
+                    resolution.provider.value,
+                    resolution.model,
+                    resolution.harness_alias,
+                    resolution.role,
+                    resolution.effort,
+                    DispatchState.PENDING.value,
+                    now_str,
                     fingerprint,
                 ),
             )
@@ -659,7 +727,7 @@ class CoordStore:
                 created_at_utc=now_utc,
                 expires_at_utc=expires_at,
             )
-            return winner, created_lease, False, evaluations
+            return winner, created_lease, dispatch_id, False, evaluations
 
     def renew_lease(self, lease_id: str, *, extend_sec: int, clock: Clock) -> LeaseRecord:
         if extend_sec <= 0 or extend_sec > MAX_LEASE_TTL_SEC:
@@ -725,3 +793,219 @@ class CoordStore:
         if result is None:
             raise StorageError(f"Unexpected empty cancel result for {lease_id!r}")
         return result
+
+    def _row_to_dispatch(self, row: sqlite3.Row) -> DispatchRecord:
+        return DispatchRecord(
+            dispatch_id=str(row["dispatch_id"]),
+            lease_id=str(row["lease_id"]) if row["lease_id"] is not None else None,
+            campaign_id=str(row["campaign_id"]),
+            task_id=str(row["task_id"]),
+            attempt_id=str(row["attempt_id"]),
+            kind=TaskKind(row["kind"]),
+            provider=Provider(row["provider"]),
+            model=str(row["model"]),
+            harness_alias=str(row["harness_alias"]),
+            role=str(row["role"]),
+            effort=str(row["effort"]),
+            state=DispatchState(row["state"]),
+            created_at_utc=parse_utc(row["created_at_utc"]),
+            started_at_utc=parse_utc(row["started_at_utc"]) if row["started_at_utc"] else None,
+            finished_at_utc=parse_utc(row["finished_at_utc"]) if row["finished_at_utc"] else None,
+            exit_code=int(row["exit_code"]) if row["exit_code"] is not None else None,
+            duration_sec=float(row["duration_sec"]) if row["duration_sec"] is not None else None,
+            cmd_basename=str(row["cmd_basename"]) if row["cmd_basename"] is not None else None,
+        )
+
+    def admit_non_metered_dispatch(
+        self,
+        *,
+        request: RouteRequest,
+        resolution: ModelResolution,
+        clock: Clock,
+    ) -> tuple[str | None, bool]:
+        """Persist or idempotently replay a dispatch row for non-metered (PRIME / LOCAL) routes."""
+        if request.dry_run:
+            return None, False
+        fingerprint = compute_request_fingerprint(
+            request,
+            est_tokens=0,
+            req_5h_bps=0,
+            req_wk_bps=0,
+        )
+        with self._write_tx() as conn:
+            existing = conn.execute(
+                """
+                SELECT * FROM dispatches
+                WHERE campaign_id = ? AND task_id = ? AND attempt_id = ?
+                """,
+                (request.campaign_id, request.task_id, request.attempt_id),
+            ).fetchone()
+            if existing is not None:
+                disp = self._row_to_dispatch(existing)
+                stored_fp = str(existing["request_fingerprint"])
+                if (
+                    disp.state in {DispatchState.PENDING, DispatchState.RUNNING, DispatchState.COMPLETED}
+                    and stored_fp == fingerprint
+                ):
+                    return disp.dispatch_id, True
+                raise InvalidInputError(
+                    f"Conflicting or terminal dispatch replay for "
+                    f"({request.campaign_id}, {request.task_id}, {request.attempt_id}): "
+                    f"existing state={disp.state.value}"
+                )
+
+            dispatch_id = f"disp_{uuid.uuid4().hex[:16]}"
+            now_str = format_utc(clock.now_utc())
+            conn.execute(
+                """
+                INSERT INTO dispatches (
+                    dispatch_id, lease_id, campaign_id, task_id, attempt_id,
+                    kind, provider, model, harness_alias, role, effort,
+                    state, created_at_utc, request_fingerprint
+                ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    dispatch_id,
+                    request.campaign_id,
+                    request.task_id,
+                    request.attempt_id,
+                    request.kind.value,
+                    resolution.provider.value,
+                    resolution.model,
+                    resolution.harness_alias,
+                    resolution.role,
+                    resolution.effort,
+                    DispatchState.PENDING.value,
+                    now_str,
+                    fingerprint,
+                ),
+            )
+            return dispatch_id, False
+
+    def _select_dispatch_row(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        dispatch_id: str | None,
+        lease_id: str | None,
+    ) -> sqlite3.Row:
+        if dispatch_id is None and lease_id is None:
+            raise InvalidInputError("Either dispatch_id or lease_id is required")
+        if dispatch_id is not None:
+            row: sqlite3.Row | None = conn.execute(
+                "SELECT * FROM dispatches WHERE dispatch_id = ?",
+                (dispatch_id,),
+            ).fetchone()
+            if row is None:
+                raise InvalidInputError(f"Dispatch not found: {dispatch_id!r}")
+            if lease_id is not None and row["lease_id"] != lease_id:
+                raise InvalidInputError(f"Dispatch {dispatch_id!r} does not match lease_id {lease_id!r}")
+            return row
+        if lease_id is None:
+            raise InvalidInputError("Either dispatch_id or lease_id is required")
+        lease_row: sqlite3.Row | None = conn.execute(
+            "SELECT * FROM dispatches WHERE lease_id = ?",
+            (lease_id,),
+        ).fetchone()
+        if lease_row is None:
+            raise InvalidInputError(f"No dispatch found for lease_id: {lease_id!r}")
+        return lease_row
+
+    def get_dispatch(
+        self,
+        *,
+        dispatch_id: str | None = None,
+        lease_id: str | None = None,
+    ) -> DispatchRecord:
+        with self._connect() as conn:
+            row = self._select_dispatch_row(conn, dispatch_id=dispatch_id, lease_id=lease_id)
+            return self._row_to_dispatch(row)
+
+    def claim_dispatch_for_exec(
+        self,
+        *,
+        dispatch_id: str | None = None,
+        lease_id: str | None = None,
+        cmd_basename: str,
+        allowed_binaries: tuple[str, ...],
+        now_utc: datetime,
+    ) -> tuple[DispatchRecord, LeaseRecord | None]:
+        """Atomically validate state, lease, and binary policy, then mark dispatch RUNNING."""
+        with self._write_tx() as conn:
+            self._expire_overdue_leases_tx(conn, now_utc)
+            row = self._select_dispatch_row(conn, dispatch_id=dispatch_id, lease_id=lease_id)
+            disp = self._row_to_dispatch(row)
+
+            if disp.state is not DispatchState.PENDING:
+                raise ExecPolicyError(
+                    f"Dispatch {disp.dispatch_id!r} cannot be executed in state {disp.state.value!r}"
+                )
+
+            lease_rec: LeaseRecord | None = None
+            if disp.lease_id is not None:
+                lease_row = conn.execute(
+                    "SELECT * FROM leases WHERE lease_id = ?",
+                    (disp.lease_id,),
+                ).fetchone()
+                if lease_row is None:
+                    raise ExecPolicyError(f"Backing lease {disp.lease_id!r} not found")
+                lease_rec = self._row_to_lease(lease_row)
+                if lease_rec.state is not LeaseState.ACTIVE:
+                    raise ExecPolicyError(
+                        f"Backing lease {disp.lease_id!r} is not active (state={lease_rec.state.value!r})"
+                    )
+
+            if cmd_basename not in allowed_binaries:
+                allowed_str = ", ".join(allowed_binaries) if allowed_binaries else "(none configured)"
+                raise ExecPolicyError(
+                    f"Binary {cmd_basename!r} is not allowed for provider {disp.provider.value!r} "
+                    f"(allowed: {allowed_str})"
+                )
+
+            conn.execute(
+                """
+                UPDATE dispatches
+                SET state = ?, started_at_utc = ?, cmd_basename = ?
+                WHERE dispatch_id = ?
+                """,
+                (DispatchState.RUNNING.value, format_utc(now_utc), cmd_basename, disp.dispatch_id),
+            )
+            updated_row = conn.execute(
+                "SELECT * FROM dispatches WHERE dispatch_id = ?",
+                (disp.dispatch_id,),
+            ).fetchone()
+            if updated_row is None:
+                raise StorageError(f"Dispatch vanished during claim: {disp.dispatch_id!r}")
+            return self._row_to_dispatch(updated_row), lease_rec
+
+    def finish_dispatch(
+        self,
+        dispatch_id: str,
+        *,
+        state: DispatchState,
+        exit_code: int | None,
+        duration_sec: float,
+        finished_at_utc: datetime,
+    ) -> DispatchRecord:
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE dispatches
+                SET state = ?, exit_code = ?, duration_sec = ?, finished_at_utc = ?
+                WHERE dispatch_id = ?
+                """,
+                (
+                    state.value,
+                    exit_code,
+                    round(duration_sec, 3),
+                    format_utc(finished_at_utc),
+                    dispatch_id,
+                ),
+            )
+            updated_row = conn.execute(
+                "SELECT * FROM dispatches WHERE dispatch_id = ?",
+                (dispatch_id,),
+            ).fetchone()
+            if updated_row is None:
+                raise StorageError(f"Dispatch not found during finish: {dispatch_id!r}")
+            return self._row_to_dispatch(updated_row)

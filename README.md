@@ -33,18 +33,21 @@ uv tool install -e .
 # 1. Inspect live or cached provider quota
 legion quota --json
 
-# 2. Select provider/model and acquire an atomic in-flight lease
+# 2. Select provider/model and acquire an atomic dispatch (+ lease for metered cloud)
 legion route --campaign-id my-camp --task-id slice-01 --attempt-id a1 \
   --kind IMPLEMENTATION --sensitivity in_house --json
+
+# 2b. Optional: execute an external worker CLI through Legion (enforces harness binary,
+#     auto-renews lease, reaps process group on timeout/signal, and records duration)
+legion exec --dispatch-id <dispatch_id> --json -- prime-agent ...
 
 # Optional: extend a long-running lease or cancel an aborted dispatch
 legion lease renew  --lease-id <lease_id> --extend-sec 1800 --json
 legion lease cancel --lease-id <lease_id> --reason "aborted" --json
 
 # 3. Record attempt and terminal task telemetry (marks lease for post-poll release)
-legion record --event attempt --campaign-id my-camp --task-id slice-01 --attempt-id a1 \
-  --lease-id <lease_id> --provider google --model google/gemini-4-helium \
-  --kind IMPLEMENTATION --outcome ACCEPTED --json
+#    After `legion exec`, --dispatch-id auto-fills metadata and measured duration:
+legion record --event attempt --dispatch-id <dispatch_id> --outcome ACCEPTED --json
 
 legion record --event task --campaign-id my-camp --task-id slice-01 \
   --kind IMPLEMENTATION --status COMPLETED --final-provider google \
@@ -54,7 +57,7 @@ legion record --event task --campaign-id my-camp --task-id slice-01 \
 legion report --since 14d --json
 ```
 
-Exit codes: `0` success, `2` invalid input/config, `3` no eligible provider (hard constraints / review deadlock), `4` quota unavailable, `5` storage/query error.
+Exit codes: `0` success, `2` invalid input/config/policy, `3` no eligible provider (hard constraints / review deadlock), `4` quota unavailable, `5` storage/query error, `6` worker execution failed/timed out/interrupted.
 
 ## Development
 

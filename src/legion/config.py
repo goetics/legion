@@ -46,6 +46,13 @@ _DEFAULT_AFFINITY: dict[tuple[QuotaProvider, TaskKind], float] = {
     (QuotaProvider.OPENAI, TaskKind.TEST_DESIGN): 0.03,
 }
 
+_DEFAULT_EXEC_ALLOWED_BINARIES: dict[Provider, tuple[str, ...]] = {
+    Provider.PRIME: ("prime-agent",),
+    Provider.OPENAI: ("codex",),
+    Provider.GOOGLE: ("agy",),
+    Provider.LOCAL: (),
+}
+
 
 def _default_model_resolution(
     provider: Provider,
@@ -211,6 +218,14 @@ class LegionConfig:
     affinity: dict[tuple[QuotaProvider, TaskKind], float] = field(
         default_factory=lambda: dict(_DEFAULT_AFFINITY)
     )
+    exec_allowed_binaries: dict[Provider, tuple[str, ...]] = field(
+        default_factory=lambda: dict(_DEFAULT_EXEC_ALLOWED_BINARIES)
+    )
+    exec_heartbeat_fraction: float = 0.33
+    exec_kill_grace_sec: float = 5.0
+
+    def allowed_binaries_for(self, provider: Provider) -> tuple[str, ...]:
+        return self.exec_allowed_binaries.get(provider, ())
 
     def default_est_tokens(self, kind: TaskKind) -> int:
         return _DEFAULT_EST_TOKENS[kind]
@@ -322,6 +337,25 @@ def _parse_affinity(raw_affinity: Any) -> dict[tuple[QuotaProvider, TaskKind], f
     return affinity
 
 
+def _parse_allowed_binaries(raw_bins: Any) -> dict[Provider, tuple[str, ...]]:
+    allowed = dict(_DEFAULT_EXEC_ALLOWED_BINARIES)
+    if raw_bins is None:
+        return allowed
+    if not isinstance(raw_bins, dict):
+        raise ConfigError("Config [exec.allowed_binaries] must be a table")
+    for prov_key, bins_raw in raw_bins.items():
+        try:
+            prov = Provider(prov_key)
+        except ValueError as exc:
+            raise ConfigError(f"Unknown exec allowed_binaries provider: {prov_key!r}") from exc
+        if not isinstance(bins_raw, list) or not all(isinstance(x, str) and x.strip() for x in bins_raw):
+            raise ConfigError(
+                f"Config exec.allowed_binaries.{prov_key} must be a list of non-empty binary names"
+            )
+        allowed[prov] = tuple(x.strip() for x in bins_raw)
+    return allowed
+
+
 def load_config(path: Path | None = None) -> LegionConfig:
     resolved = resolve_config_path(path)
     if resolved is None:
@@ -335,8 +369,13 @@ def load_config(path: Path | None = None) -> LegionConfig:
 
     quota_sec = raw.get("quota", {})
     routing_sec = raw.get("routing", {})
-    if not isinstance(quota_sec, dict) or not isinstance(routing_sec, dict):
-        raise ConfigError("Config sections [quota] and [routing] must be tables")
+    exec_sec = raw.get("exec", {})
+    if not isinstance(quota_sec, dict) or not isinstance(routing_sec, dict) or not isinstance(exec_sec, dict):
+        raise ConfigError("Config sections [quota], [routing], and [exec] must be tables")
+
+    heartbeat_fraction = _get_finite_float(exec_sec, "heartbeat_fraction", 0.33)
+    if heartbeat_fraction >= 1.0:
+        raise ConfigError("Config 'heartbeat_fraction' must be in (0.0, 1.0)")
 
     return LegionConfig(
         cache_ttl_sec=_get_positive_int(quota_sec, "cache_ttl_sec", 60, minimum=0),
@@ -362,4 +401,7 @@ def load_config(path: Path | None = None) -> LegionConfig:
         ),
         default_lease_ttl_sec=_get_positive_int(routing_sec, "default_lease_ttl_sec", 1800, minimum=1),
         affinity=_parse_affinity(routing_sec.get("affinity")),
+        exec_allowed_binaries=_parse_allowed_binaries(exec_sec.get("allowed_binaries")),
+        exec_heartbeat_fraction=heartbeat_fraction,
+        exec_kill_grace_sec=_get_finite_float(exec_sec, "kill_grace_sec", 5.0),
     )

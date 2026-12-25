@@ -1,12 +1,14 @@
 """Pure domain types, enums, and errors for Legion (zero I/O)."""
 
 from legion.domain.errors import (
+    EXIT_EXEC_FAILED,
     EXIT_INVALID_INPUT,
     EXIT_NO_ELIGIBLE_PROVIDER,
     EXIT_OK,
     EXIT_QUOTA_UNAVAILABLE,
     EXIT_STORAGE_ERROR,
     ConfigError,
+    ExecPolicyError,
     InvalidInputError,
     LegionError,
     NoEligibleProviderError,
@@ -22,6 +24,8 @@ from legion.domain.models import (
     AttemptEvent,
     CandidateEvaluation,
     Clock,
+    DispatchRecord,
+    DispatchState,
     LeaseRecord,
     LeaseState,
     MeasurementStatus,
@@ -48,6 +52,7 @@ from legion.domain.models import (
 
 __all__ = [
     "BPS_SCALE",
+    "EXIT_EXEC_FAILED",
     "EXIT_INVALID_INPUT",
     "EXIT_NO_ELIGIBLE_PROVIDER",
     "EXIT_OK",
@@ -59,6 +64,9 @@ __all__ = [
     "CandidateEvaluation",
     "Clock",
     "ConfigError",
+    "DispatchRecord",
+    "DispatchState",
+    "ExecPolicyError",
     "InvalidInputError",
     "LeaseRecord",
     "LeaseState",

@@ -12,6 +12,7 @@ from typing import Any, NoReturn
 
 from legion.config import load_config, resolve_state_dir
 from legion.domain.errors import (
+    EXIT_EXEC_FAILED,
     EXIT_INVALID_INPUT,
     EXIT_NO_ELIGIBLE_PROVIDER,
     EXIT_OK,
@@ -37,7 +38,7 @@ from legion.domain.models import (
     bps_to_pct,
     format_utc,
 )
-from legion.service import LegionService, QuotaResult, RecordResult
+from legion.service import ExecResult, LegionService, QuotaResult, RecordResult
 from legion.telemetry.reporter import ReportResult
 
 
@@ -91,9 +92,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_record = sub.add_parser("record", parents=[sub_common], help="Append a task or attempt telemetry event")
     p_record.add_argument("--event", choices=["attempt", "task"], required=True, help="Telemetry event type")
     p_record.add_argument("--event-id", default=None, help="Idempotency UUID (auto-generated if omitted)")
-    p_record.add_argument("--campaign-id", required=True, help="Campaign identifier")
-    p_record.add_argument("--task-id", required=True, help="Task identifier")
-    p_record.add_argument("--kind", choices=[k.value for k in TaskKind], required=True, help="Task kind")
+    p_record.add_argument(
+        "--dispatch-id",
+        default=None,
+        help="Dispatch ID from `legion route` (auto-fills attempt metadata and duration)",
+    )
+    p_record.add_argument("--campaign-id", default=None, help="Campaign identifier")
+    p_record.add_argument("--task-id", default=None, help="Task identifier")
+    p_record.add_argument("--kind", choices=[k.value for k in TaskKind], default=None, help="Task kind")
     p_record.add_argument("--slice", dest="slice_name", default=None, help="Optional slice identifier")
     p_record.add_argument("--notes", default=None, help="Optional notes (UTF-8 byte-bounded)")
 
@@ -207,6 +213,37 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_report.add_argument("--campaign-id", default=None, help="Filter by campaign ID")
 
+    p_exec = sub.add_parser(
+        "exec",
+        parents=[sub_common],
+        help="Execute a routed worker CLI command with lease heartbeat and telemetry",
+    )
+    p_exec.add_argument("--dispatch-id", default=None, help="Dispatch ID returned by `legion route`")
+    p_exec.add_argument(
+        "--lease-id",
+        default=None,
+        help="Lease ID returned by `legion route` (alias for --dispatch-id on metered providers)",
+    )
+    p_exec.add_argument("--cwd", type=Path, default=None, help="Working directory for the worker process")
+    p_exec.add_argument(
+        "--timeout-sec",
+        type=float,
+        default=None,
+        help="Optional hard timeout in seconds before reaping the worker process group",
+    )
+    p_exec.add_argument(
+        "--on-zero",
+        choices=["defer", "accept"],
+        default="defer",
+        help="On exit 0: 'defer' (default, wait for review/record) or 'accept' (record ACCEPTED immediately)",
+    )
+    p_exec.add_argument(
+        "--log-file",
+        type=Path,
+        default=None,
+        help="Redirect worker stdout/stderr to a log file instead of inheriting stdio",
+    )
+
     return parser
 
 
@@ -246,7 +283,8 @@ def _render_route_text(decision: RouteDecision) -> None:
         sel = decision.selected
         print(
             f"{decision.decision}: provider={sel.provider.value} model={sel.model} "
-            f"alias={sel.harness_alias!r} effort={sel.effort} lease={decision.lease_id or 'none'}"
+            f"alias={sel.harness_alias!r} effort={sel.effort} "
+            f"dispatch={decision.dispatch_id or 'none'} lease={decision.lease_id or 'none'}"
         )
     else:
         print(f"{decision.decision}: no eligible provider")
@@ -375,17 +413,99 @@ def _run_quota(service: LegionService, args: argparse.Namespace) -> int:
     return EXIT_QUOTA_UNAVAILABLE if result.all_unavailable else EXIT_OK
 
 
+def _render_exec_text(result: ExecResult) -> None:
+    disp = result.dispatch
+    lease_str = result.lease_state.value if result.lease_state is not None else "none"
+    outcome_str = result.recorded_outcome.value if result.recorded_outcome is not None else "deferred"
+    print(
+        f"Exec {disp.dispatch_id}: state={disp.state.value} provider={disp.provider.value} "
+        f"exit_code={result.child_exit_code} duration={result.duration_sec:.2f}s "
+        f"lease={lease_str} outcome={outcome_str}"
+    )
+    if result.spawn_error:
+        print(f"error: spawn failed: {result.spawn_error}", file=sys.stderr)
+
+
+def _run_exec(service: LegionService, args: argparse.Namespace, passthrough_cmd: list[str]) -> int:
+    if not passthrough_cmd:
+        raise InvalidInputError(
+            "Missing worker command after '--' (e.g. legion exec --dispatch-id ... -- cmd)"
+        )
+    if args.dispatch_id is None and args.lease_id is None:
+        raise InvalidInputError("Either --dispatch-id or --lease-id is required for `legion exec`")
+    result = service.exec_dispatch(
+        cmd=passthrough_cmd,
+        dispatch_id=args.dispatch_id,
+        lease_id=args.lease_id,
+        cwd=args.cwd,
+        timeout_sec=args.timeout_sec,
+        on_zero=args.on_zero,
+        log_file=args.log_file,
+        stdout_to_stderr=bool(args.as_json),
+    )
+    if args.as_json:
+        _print_json(result.to_dict())
+    else:
+        _render_exec_text(result)
+    return EXIT_OK if result.succeeded else EXIT_EXEC_FAILED
+
+
 def _run_record(service: LegionService, args: argparse.Namespace, clock: SystemClock) -> int:
     now = clock.now_utc()
     event_id = args.event_id or str(uuid.uuid4())
 
     if args.event == "attempt":
+        campaign_id = args.campaign_id
+        task_id = args.task_id
+        attempt_id = args.attempt_id
+        provider_raw = args.provider
+        model = args.model
+        kind_raw = args.kind
+        lease_id = args.lease_id
+        role = args.role
+        effort = args.effort
+        duration_sec = args.duration_sec
+
+        if args.dispatch_id is not None:
+            disp = service.get_dispatch(dispatch_id=args.dispatch_id)
+            mismatches = [
+                name
+                for name, provided, expected in (
+                    ("--campaign-id", campaign_id, disp.campaign_id),
+                    ("--task-id", task_id, disp.task_id),
+                    ("--attempt-id", attempt_id, disp.attempt_id),
+                    ("--provider", provider_raw, disp.provider.value),
+                    ("--model", model, disp.model),
+                    ("--kind", kind_raw, disp.kind.value),
+                    ("--lease-id", lease_id, disp.lease_id),
+                )
+                if provided is not None and provided != expected
+            ]
+            if mismatches:
+                raise InvalidInputError(
+                    f"Flags {', '.join(mismatches)} conflict with dispatch {args.dispatch_id!r}"
+                )
+            campaign_id = disp.campaign_id
+            task_id = disp.task_id
+            attempt_id = disp.attempt_id
+            provider_raw = disp.provider.value
+            model = disp.model
+            kind_raw = disp.kind.value
+            lease_id = disp.lease_id
+            role = role if role is not None else disp.role
+            effort = effort if effort is not None else disp.effort
+            if duration_sec is None and disp.duration_sec is not None:
+                duration_sec = disp.duration_sec
+
         missing = [
             flag
             for flag, val in (
-                ("--attempt-id", args.attempt_id),
-                ("--provider", args.provider),
-                ("--model", args.model),
+                ("--campaign-id", campaign_id),
+                ("--task-id", task_id),
+                ("--kind", kind_raw),
+                ("--attempt-id", attempt_id),
+                ("--provider", provider_raw),
+                ("--model", model),
                 ("--outcome", args.outcome),
             )
             if not val
@@ -401,7 +521,7 @@ def _run_record(service: LegionService, args: argparse.Namespace, clock: SystemC
                 args.output_tokens,
                 args.reasoning_tokens,
                 args.total_tokens,
-                args.duration_sec,
+                duration_sec,
                 args.cost_usd,
             )
         )
@@ -413,31 +533,43 @@ def _run_record(service: LegionService, args: argparse.Namespace, clock: SystemC
         attempt_event = AttemptEvent(
             event_id=event_id,
             recorded_at_utc=now,
-            campaign_id=args.campaign_id,
-            task_id=args.task_id,
-            attempt_id=args.attempt_id,
-            provider=Provider(args.provider),
-            model=args.model,
-            kind=TaskKind(args.kind),
+            campaign_id=campaign_id,
+            task_id=task_id,
+            attempt_id=attempt_id,
+            provider=Provider(provider_raw),
+            model=model,
+            kind=TaskKind(kind_raw),
             outcome=Outcome(args.outcome),
-            lease_id=args.lease_id,
+            lease_id=lease_id,
             slice_name=args.slice_name,
-            role=args.role,
-            effort=args.effort,
+            role=role,
+            effort=effort,
             measurement_status=m_status,
             input_tokens=args.input_tokens,
             cached_input_tokens=args.cached_input_tokens,
             output_tokens=args.output_tokens,
             reasoning_tokens=args.reasoning_tokens,
             total_tokens=args.total_tokens,
-            duration_sec=args.duration_sec,
+            duration_sec=duration_sec,
             cost_usd=args.cost_usd,
             notes=args.notes,
         )
         result = service.record_attempt(attempt_event)
     else:
-        if not args.status:
-            raise InvalidInputError("Missing required flag for --event task: --status")
+        if args.dispatch_id is not None:
+            raise InvalidInputError("--dispatch-id is only supported for --event attempt")
+        missing_task = [
+            flag
+            for flag, val in (
+                ("--campaign-id", args.campaign_id),
+                ("--task-id", args.task_id),
+                ("--kind", args.kind),
+                ("--status", args.status),
+            )
+            if not val
+        ]
+        if missing_task:
+            raise InvalidInputError(f"Missing required flags for --event task: {', '.join(missing_task)}")
         task_event = TaskEvent(
             event_id=event_id,
             recorded_at_utc=now,
@@ -461,10 +593,19 @@ def _run_record(service: LegionService, args: argparse.Namespace, clock: SystemC
 
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    as_json_hint = "--json" in raw_argv
+    has_separator = "--" in raw_argv
+    if has_separator:
+        sep_idx = raw_argv.index("--")
+        legion_argv = raw_argv[:sep_idx]
+        passthrough_cmd = raw_argv[sep_idx + 1 :]
+    else:
+        legion_argv = raw_argv
+        passthrough_cmd = []
+
+    as_json_hint = "--json" in legion_argv
     parser = _build_parser()
     try:
-        args = parser.parse_args(raw_argv)
+        args = parser.parse_args(legion_argv)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else EXIT_INVALID_INPUT
     except LegionError as exc:
@@ -485,6 +626,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     clock = SystemClock()
     try:
+        if has_separator and args.command != "exec":
+            raise InvalidInputError(f"Unexpected '--' passthrough command for subcommand {args.command!r}")
         config = load_config(args.config)
         state_dir = resolve_state_dir(args.state_dir)
         service = LegionService(config=config, state_dir=state_dir, clock=clock)
@@ -498,6 +641,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_lease(service, args)
         if args.command == "report":
             return _run_report(service, args)
+        if args.command == "exec":
+            return _run_exec(service, args, passthrough_cmd)
         raise InvalidInputError(f"Unsupported command: {args.command}")
     except LegionError as exc:
         if args.as_json:

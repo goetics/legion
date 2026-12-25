@@ -78,6 +78,15 @@ class LeaseState(StrEnum):
     CANCELLED = "cancelled"
 
 
+class DispatchState(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    TIMED_OUT = "timed_out"
+    CANCELLED = "cancelled"
+
+
 class MeasurementStatus(StrEnum):
     MEASURED = "measured"
     UNAVAILABLE = "unavailable"
@@ -335,6 +344,52 @@ class LeaseRecord:
 
 
 @dataclass(frozen=True)
+class DispatchRecord:
+    dispatch_id: str
+    lease_id: str | None
+    campaign_id: str
+    task_id: str
+    attempt_id: str
+    kind: TaskKind
+    provider: Provider
+    model: str
+    harness_alias: str
+    role: str
+    effort: str
+    state: DispatchState
+    created_at_utc: datetime
+    started_at_utc: datetime | None = None
+    finished_at_utc: datetime | None = None
+    exit_code: int | None = None
+    duration_sec: float | None = None
+    cmd_basename: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "dispatch_id": self.dispatch_id,
+            "lease_id": self.lease_id,
+            "campaign_id": self.campaign_id,
+            "task_id": self.task_id,
+            "attempt_id": self.attempt_id,
+            "kind": self.kind.value,
+            "provider": self.provider.value,
+            "model": self.model,
+            "harness_alias": self.harness_alias,
+            "role": self.role,
+            "effort": self.effort,
+            "state": self.state.value,
+            "created_at_utc": format_utc(self.created_at_utc),
+            "started_at_utc": format_utc(self.started_at_utc) if self.started_at_utc is not None else None,
+            "finished_at_utc": (
+                format_utc(self.finished_at_utc) if self.finished_at_utc is not None else None
+            ),
+            "exit_code": self.exit_code,
+            "duration_sec": round(self.duration_sec, 3) if self.duration_sec is not None else None,
+            "cmd_basename": self.cmd_basename,
+        }
+
+
+@dataclass(frozen=True)
 class RouteRequest:
     campaign_id: str
     task_id: str
@@ -396,6 +451,7 @@ class RouteDecision:
     selected_pace_ratio: float | None
     candidates: dict[QuotaProvider, CandidateEvaluation]
     warnings: tuple[str, ...] = ()
+    dispatch_id: str | None = None
 
     @property
     def all_quota_unavailable(self) -> bool:
@@ -421,6 +477,7 @@ class RouteDecision:
             "campaign_id": self.campaign_id,
             "task_id": self.task_id,
             "attempt_id": self.attempt_id,
+            "dispatch_id": self.dispatch_id,
             "lease_id": self.lease_id,
             "lease_replayed": self.lease_replayed,
             "selected": sel_dict,

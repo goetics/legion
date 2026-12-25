@@ -7,6 +7,7 @@ EXIT_INVALID_INPUT = 2
 EXIT_NO_ELIGIBLE_PROVIDER = 3
 EXIT_QUOTA_UNAVAILABLE = 4
 EXIT_STORAGE_ERROR = 5
+EXIT_EXEC_FAILED = 6
 
 
 class LegionError(Exception):
@@ -28,6 +29,10 @@ class InvalidInputError(LegionError):
 
 class ConfigError(InvalidInputError):
     error_code = "INVALID_CONFIG"
+
+
+class ExecPolicyError(InvalidInputError):
+    error_code = "EXEC_POLICY_VIOLATION"
 
 
 class NoEligibleProviderError(LegionError):

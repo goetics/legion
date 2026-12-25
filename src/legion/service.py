@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import math
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from legion.config import LegionConfig
 from legion.domain.errors import InvalidInputError, QuotaPollError
@@ -17,8 +18,12 @@ from legion.domain.models import (
     AssuranceTier,
     AttemptEvent,
     Clock,
+    DispatchRecord,
+    DispatchState,
     LeaseRecord,
     LeaseState,
+    MeasurementStatus,
+    Outcome,
     Provider,
     ProviderQuotaSnapshot,
     QuotaProvider,
@@ -32,6 +37,7 @@ from legion.domain.models import (
     TaskKind,
     format_utc,
 )
+from legion.exec.runner import run_subprocess
 from legion.quota.agy import AgyPoller
 from legion.quota.codex import CodexPoller
 from legion.routing.constraints import requires_cross_provider
@@ -85,6 +91,43 @@ class RecordResult:
             "recorded_at_utc": format_utc(self.recorded_at_utc),
             "log_path": str(self.log_path),
             "lease_state": self.lease_state.value if self.lease_state is not None else "none",
+        }
+
+
+@dataclass(frozen=True)
+class ExecResult:
+    dispatch: DispatchRecord
+    lease_state: LeaseState | None
+    child_exit_code: int | None
+    timed_out: bool
+    interrupted_signal: int | None
+    duration_sec: float
+    recorded_event_id: str | None
+    recorded_outcome: Outcome | None
+    spawn_error: str | None = None
+
+    @property
+    def succeeded(self) -> bool:
+        return (
+            not self.timed_out
+            and self.interrupted_signal is None
+            and self.spawn_error is None
+            and self.child_exit_code == 0
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "succeeded": self.succeeded,
+            "dispatch": self.dispatch.to_dict(),
+            "lease_state": self.lease_state.value if self.lease_state is not None else "none",
+            "child_exit_code": self.child_exit_code,
+            "timed_out": self.timed_out,
+            "interrupted_signal": self.interrupted_signal,
+            "duration_sec": round(self.duration_sec, 3),
+            "recorded_event_id": self.recorded_event_id,
+            "recorded_outcome": (self.recorded_outcome.value if self.recorded_outcome is not None else None),
+            "spawn_error": self.spawn_error,
         }
 
 
@@ -354,18 +397,37 @@ class LegionService:
                     ),
                 )
             resolution = self._config.resolve_model(Provider.LOCAL, norm_kind, norm_tier)
+            norm_req = RouteRequest(
+                campaign_id=request.campaign_id,
+                task_id=request.task_id,
+                attempt_id=request.attempt_id,
+                kind=norm_kind,
+                sensitivity=norm_sensitivity,
+                assurance_tier=norm_tier,
+                author_provider=request.author_provider,
+                allow_prime=request.allow_prime,
+                lease_ttl_sec=request.lease_ttl_sec,
+                refresh=request.refresh,
+                dry_run=request.dry_run,
+            )
+            dispatch_id, replayed = self._store.admit_non_metered_dispatch(
+                request=norm_req,
+                resolution=resolution,
+                clock=self._clock,
+            )
             return RouteDecision(
                 decision="SELECTED",
                 campaign_id=request.campaign_id,
                 task_id=request.task_id,
                 attempt_id=request.attempt_id,
                 lease_id=None,
-                lease_replayed=False,
+                lease_replayed=replayed,
                 selected=resolution,
                 selected_score=None,
                 selected_pace_ratio=None,
                 candidates={},
                 warnings=("LOCAL_ONLY_EGRESS: routed to local_bounded without cloud poll",),
+                dispatch_id=dispatch_id,
             )
 
         if (
@@ -374,18 +436,37 @@ class LegionService:
             and request.allow_prime
         ):
             resolution = self._config.resolve_model(Provider.PRIME, norm_kind, norm_tier)
+            norm_req = RouteRequest(
+                campaign_id=request.campaign_id,
+                task_id=request.task_id,
+                attempt_id=request.attempt_id,
+                kind=norm_kind,
+                sensitivity=norm_sensitivity,
+                assurance_tier=norm_tier,
+                author_provider=request.author_provider,
+                allow_prime=request.allow_prime,
+                lease_ttl_sec=request.lease_ttl_sec,
+                refresh=request.refresh,
+                dry_run=request.dry_run,
+            )
+            dispatch_id, replayed = self._store.admit_non_metered_dispatch(
+                request=norm_req,
+                resolution=resolution,
+                clock=self._clock,
+            )
             return RouteDecision(
                 decision="SELECTED",
                 campaign_id=request.campaign_id,
                 task_id=request.task_id,
                 attempt_id=request.attempt_id,
                 lease_id=None,
-                lease_replayed=False,
+                lease_replayed=replayed,
                 selected=resolution,
                 selected_score=None,
                 selected_pace_ratio=None,
                 candidates={},
                 warnings=("PRIME_FIRST: routed nonsensitive implementation to PRIME without cloud lease",),
+                dispatch_id=dispatch_id,
             )
 
         est_tokens = request.est_tokens
@@ -429,7 +510,7 @@ class LegionService:
             dry_run=request.dry_run,
         )
 
-        winner, lease, replayed, evaluations = self._store.admit_route_atomically(
+        winner, lease, dispatch_id, replayed, evaluations = self._store.admit_route_atomically(
             request=norm_req,
             est_tokens=est_tokens,
             req_5h_bps=req_5h_bps,
@@ -467,6 +548,256 @@ class LegionService:
             selected_pace_ratio=winner_eval.pace_ratio if winner_eval is not None else None,
             candidates=evaluations,
             warnings=tuple(warnings),
+            dispatch_id=dispatch_id,
+        )
+
+    def get_dispatch(
+        self,
+        *,
+        dispatch_id: str | None = None,
+        lease_id: str | None = None,
+    ) -> DispatchRecord:
+        if dispatch_id is not None:
+            _validate_non_empty(dispatch_id, "dispatch_id")
+        if lease_id is not None:
+            _validate_non_empty(lease_id, "lease_id")
+        return self._store.get_dispatch(dispatch_id=dispatch_id, lease_id=lease_id)
+
+    def exec_dispatch(
+        self,
+        *,
+        cmd: Sequence[str],
+        dispatch_id: str | None = None,
+        lease_id: str | None = None,
+        cwd: Path | None = None,
+        timeout_sec: float | None = None,
+        on_zero: Literal["defer", "accept"] = "defer",
+        log_file: Path | None = None,
+        stdout_to_stderr: bool = False,
+        heartbeat_interval_override_sec: float | None = None,
+    ) -> ExecResult:
+        if not cmd or not cmd[0].strip():
+            raise InvalidInputError("Command must be non-empty")
+        if timeout_sec is not None and (not math.isfinite(timeout_sec) or timeout_sec <= 0.0):
+            raise InvalidInputError(f"timeout_sec must be a finite number > 0, got {timeout_sec}")
+        if on_zero not in {"defer", "accept"}:
+            raise InvalidInputError(f"on_zero must be 'defer' or 'accept', got {on_zero!r}")
+        if dispatch_id is not None:
+            _validate_non_empty(dispatch_id, "dispatch_id")
+        if lease_id is not None:
+            _validate_non_empty(lease_id, "lease_id")
+        if cwd is not None and not cwd.is_dir():
+            raise InvalidInputError(f"cwd does not exist or is not a directory: {cwd}")
+
+        target_disp = self._store.get_dispatch(dispatch_id=dispatch_id, lease_id=lease_id)
+        allowed_bins = self._config.allowed_binaries_for(target_disp.provider)
+        cmd_basename = Path(cmd[0]).name
+
+        claimed_disp, lease_rec = self._store.claim_dispatch_for_exec(
+            dispatch_id=target_disp.dispatch_id,
+            lease_id=lease_id,
+            cmd_basename=cmd_basename,
+            allowed_binaries=allowed_bins,
+            now_utc=self._clock.now_utc(),
+        )
+
+        hb_interval: float | None = None
+        hb_callback = None
+        if lease_rec is not None:
+            ttl_sec = max(1.0, (lease_rec.expires_at_utc - lease_rec.created_at_utc).total_seconds())
+            hb_interval = (
+                heartbeat_interval_override_sec
+                if heartbeat_interval_override_sec is not None
+                else max(1.0, ttl_sec * self._config.exec_heartbeat_fraction)
+            )
+            extend_sec = min(MAX_LEASE_TTL_SEC, max(60, round(ttl_sec)))
+            active_lease_id = lease_rec.lease_id
+
+            def _renew() -> None:
+                self._store.renew_lease(active_lease_id, extend_sec=extend_sec, clock=self._clock)
+
+            hb_callback = _renew
+
+        run_res = run_subprocess(
+            cmd,
+            cwd=cwd,
+            timeout_sec=timeout_sec,
+            kill_grace_sec=self._config.exec_kill_grace_sec,
+            log_file=log_file,
+            stdout_to_stderr=stdout_to_stderr,
+            heartbeat_interval_sec=hb_interval,
+            on_heartbeat=hb_callback,
+            clock=self._clock,
+        )
+
+        finished_now = self._clock.now_utc()
+        lease_state: LeaseState | None = None
+        recorded_event_id: str | None = None
+        recorded_outcome: Outcome | None = None
+
+        if run_res.interrupted_signal is not None:
+            final_disp_state = DispatchState.CANCELLED
+            if claimed_disp.lease_id is not None:
+                cancelled = self._store.cancel_lease(
+                    claimed_disp.lease_id,
+                    reason=f"exec interrupted by signal {run_res.interrupted_signal}",
+                    clock=self._clock,
+                )
+                lease_state = cancelled.state
+            rec = self.record_attempt(
+                AttemptEvent(
+                    event_id=str(uuid.uuid4()),
+                    recorded_at_utc=finished_now,
+                    campaign_id=claimed_disp.campaign_id,
+                    task_id=claimed_disp.task_id,
+                    attempt_id=claimed_disp.attempt_id,
+                    provider=claimed_disp.provider,
+                    model=claimed_disp.model,
+                    kind=claimed_disp.kind,
+                    outcome=Outcome.CANCELLED,
+                    lease_id=claimed_disp.lease_id,
+                    role=claimed_disp.role,
+                    effort=claimed_disp.effort,
+                    measurement_status=MeasurementStatus.MEASURED,
+                    duration_sec=round(run_res.duration_sec, 3),
+                    notes=f"exec interrupted by signal {run_res.interrupted_signal}",
+                )
+            )
+            recorded_event_id = rec.event_id
+            recorded_outcome = Outcome.CANCELLED
+            if rec.lease_state is not None:
+                lease_state = rec.lease_state
+        elif run_res.spawn_error is not None:
+            final_disp_state = DispatchState.FAILED
+            if claimed_disp.lease_id is not None:
+                cancelled = self._store.cancel_lease(
+                    claimed_disp.lease_id,
+                    reason=f"exec spawn failed: {_sanitize_error_diagnostic(run_res.spawn_error, 128)}",
+                    clock=self._clock,
+                )
+                lease_state = cancelled.state
+            rec = self.record_attempt(
+                AttemptEvent(
+                    event_id=str(uuid.uuid4()),
+                    recorded_at_utc=finished_now,
+                    campaign_id=claimed_disp.campaign_id,
+                    task_id=claimed_disp.task_id,
+                    attempt_id=claimed_disp.attempt_id,
+                    provider=claimed_disp.provider,
+                    model=claimed_disp.model,
+                    kind=claimed_disp.kind,
+                    outcome=Outcome.ERROR,
+                    lease_id=claimed_disp.lease_id,
+                    role=claimed_disp.role,
+                    effort=claimed_disp.effort,
+                    measurement_status=MeasurementStatus.MEASURED,
+                    duration_sec=round(run_res.duration_sec, 3),
+                    notes=f"exec spawn failed: {_sanitize_error_diagnostic(run_res.spawn_error, 256)}",
+                )
+            )
+            recorded_event_id = rec.event_id
+            recorded_outcome = Outcome.ERROR
+            if rec.lease_state is not None:
+                lease_state = rec.lease_state
+        elif run_res.timed_out:
+            final_disp_state = DispatchState.TIMED_OUT
+            rec = self.record_attempt(
+                AttemptEvent(
+                    event_id=str(uuid.uuid4()),
+                    recorded_at_utc=finished_now,
+                    campaign_id=claimed_disp.campaign_id,
+                    task_id=claimed_disp.task_id,
+                    attempt_id=claimed_disp.attempt_id,
+                    provider=claimed_disp.provider,
+                    model=claimed_disp.model,
+                    kind=claimed_disp.kind,
+                    outcome=Outcome.STALL_RETRY,
+                    lease_id=claimed_disp.lease_id,
+                    role=claimed_disp.role,
+                    effort=claimed_disp.effort,
+                    measurement_status=MeasurementStatus.MEASURED,
+                    duration_sec=round(run_res.duration_sec, 3),
+                    notes=f"exec timed out after {timeout_sec:.1f}s" if timeout_sec else "exec timed out",
+                )
+            )
+            recorded_event_id = rec.event_id
+            recorded_outcome = Outcome.STALL_RETRY
+            lease_state = rec.lease_state
+        elif run_res.exit_code != 0:
+            final_disp_state = DispatchState.FAILED
+            rec = self.record_attempt(
+                AttemptEvent(
+                    event_id=str(uuid.uuid4()),
+                    recorded_at_utc=finished_now,
+                    campaign_id=claimed_disp.campaign_id,
+                    task_id=claimed_disp.task_id,
+                    attempt_id=claimed_disp.attempt_id,
+                    provider=claimed_disp.provider,
+                    model=claimed_disp.model,
+                    kind=claimed_disp.kind,
+                    outcome=Outcome.ERROR,
+                    lease_id=claimed_disp.lease_id,
+                    role=claimed_disp.role,
+                    effort=claimed_disp.effort,
+                    measurement_status=MeasurementStatus.MEASURED,
+                    duration_sec=round(run_res.duration_sec, 3),
+                    notes=f"exec exited with code {run_res.exit_code}",
+                )
+            )
+            recorded_event_id = rec.event_id
+            recorded_outcome = Outcome.ERROR
+            lease_state = rec.lease_state
+        else:
+            final_disp_state = DispatchState.COMPLETED
+            if on_zero == "accept":
+                rec = self.record_attempt(
+                    AttemptEvent(
+                        event_id=str(uuid.uuid4()),
+                        recorded_at_utc=finished_now,
+                        campaign_id=claimed_disp.campaign_id,
+                        task_id=claimed_disp.task_id,
+                        attempt_id=claimed_disp.attempt_id,
+                        provider=claimed_disp.provider,
+                        model=claimed_disp.model,
+                        kind=claimed_disp.kind,
+                        outcome=Outcome.ACCEPTED,
+                        lease_id=claimed_disp.lease_id,
+                        role=claimed_disp.role,
+                        effort=claimed_disp.effort,
+                        measurement_status=MeasurementStatus.MEASURED,
+                        duration_sec=round(run_res.duration_sec, 3),
+                    )
+                )
+                recorded_event_id = rec.event_id
+                recorded_outcome = Outcome.ACCEPTED
+                lease_state = rec.lease_state
+            elif claimed_disp.lease_id is not None:
+                lease_state = self._store.mark_lease_pending_poll_release(
+                    claimed_disp.lease_id,
+                    campaign_id=claimed_disp.campaign_id,
+                    task_id=claimed_disp.task_id,
+                    attempt_id=claimed_disp.attempt_id,
+                    provider=claimed_disp.provider,
+                    completed_at_utc=finished_now,
+                )
+
+        final_disp = self._store.finish_dispatch(
+            claimed_disp.dispatch_id,
+            state=final_disp_state,
+            exit_code=run_res.exit_code,
+            duration_sec=run_res.duration_sec,
+            finished_at_utc=finished_now,
+        )
+        return ExecResult(
+            dispatch=final_disp,
+            lease_state=lease_state,
+            child_exit_code=run_res.exit_code,
+            timed_out=run_res.timed_out,
+            interrupted_signal=run_res.interrupted_signal,
+            duration_sec=run_res.duration_sec,
+            recorded_event_id=recorded_event_id,
+            recorded_outcome=recorded_outcome,
+            spawn_error=run_res.spawn_error,
         )
 
     def renew_lease(self, lease_id: str, *, extend_sec: int = 1800) -> LeaseRecord:
