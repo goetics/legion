@@ -2,8 +2,9 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/legion-mark-dark.svg">
-    <img src="assets/legion-mark-light.svg" alt="" width="240">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/legion-lockup-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/legion-lockup-light.svg">
+    <img src="assets/legion-lockup-light.svg" alt="legion" width="240">
   </picture>
 </p>
 

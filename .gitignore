@@ -1,8 +1,8 @@
 .env
 .env.*
 /.state/
-data/
-artifacts/
+/data/
+/artifacts/
 /results/
 .venv/
 __pycache__/
