@@ -11,6 +11,14 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from legion.config import load_config, resolve_state_dir
+from legion.decisions.calibrate import (
+    calibrate_traces,
+    format_reliability_table,
+    load_labeled_traces,
+)
+from legion.decisions.cli_helpers import execute_decide_command, load_questions_file
+from legion.decisions.lockfile import lockfile_filename, lockfile_to_dict, write_lockfile
+from legion.decisions.types import GEMINI_DECISION_2_SNAPSHOT_ID
 from legion.domain.errors import (
     EXIT_EXEC_FAILED,
     EXIT_INVALID_INPUT,
@@ -243,6 +251,68 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Redirect worker stdout/stderr to a log file instead of inheriting stdio",
     )
+
+    p_decide = sub.add_parser(
+        "decide",
+        parents=[sub_common],
+        help="Run a calibrated System One decision batch via Gemini Decision 2 (OpenRouter)",
+    )
+    p_decide.add_argument("--route-id", required=True, help="Route identifier")
+    p_decide.add_argument(
+        "--questions", type=Path, required=True, help="Path to JSON file defining nouls/choices/scores"
+    )
+    state_grp = p_decide.add_mutually_exclusive_group(required=True)
+    state_grp.add_argument("--state", type=Path, default=None, help="Path to JSON or text state file")
+    state_grp.add_argument("--state-json", default=None, help="Inline JSON object or string state")
+    cal_grp = p_decide.add_mutually_exclusive_group(required=True)
+    cal_grp.add_argument(
+        "--lockfile", type=Path, default=None, help="Path to verified calibration lockfile JSON"
+    )
+    cal_grp.add_argument(
+        "--raw",
+        action="store_true",
+        default=False,
+        help="Uncalibrated trace-collection mode (omits confidence gates; marks calibrated=false)",
+    )
+    p_decide.add_argument(
+        "--sensitivity",
+        choices=[s.value for s in Sensitivity],
+        default=Sensitivity.IN_HOUSE.value,
+        help="Campaign sensitivity tier (local_only hard-rejects cloud calls)",
+    )
+    p_decide.add_argument("--timeout-sec", type=float, default=10.0, help="HTTP timeout in seconds")
+
+    p_cal = sub.add_parser(
+        "calibrate",
+        parents=[sub_common],
+        help="Compute 10-bin ECE, Brier score, and write a verified calibration lockfile",
+    )
+    p_cal.add_argument("--traces", type=Path, required=True, help="Path to JSONL labeled traces (N >= 100)")
+    p_cal.add_argument("--route-id", required=True, help="Route identifier")
+    hash_grp = p_cal.add_mutually_exclusive_group(required=True)
+    hash_grp.add_argument(
+        "--question-prompt-hash", default=None, help="SHA-256 hash of canonicalized question criteria"
+    )
+    hash_grp.add_argument(
+        "--questions",
+        type=Path,
+        default=None,
+        help="Path to JSON question spec file (computes canonical question_prompt_hash automatically)",
+    )
+    p_cal.add_argument(
+        "--model-version-id",
+        default=GEMINI_DECISION_2_SNAPSHOT_ID,
+        help=f"Pinned model snapshot ID (default: {GEMINI_DECISION_2_SNAPSHOT_ID})",
+    )
+    p_cal.add_argument("--out-dir", type=Path, default=Path(), help="Directory to write lockfile JSON")
+    p_cal.add_argument(
+        "--max-escalation-rate",
+        type=float,
+        default=0.20,
+        help="Maximum allowed escalation rate for operating-point selection (default: 0.20)",
+    )
+    p_cal.add_argument("--choice-tau-confidence", type=float, default=None, help="Optional choice cutoff")
+    p_cal.add_argument("--score-tau-confidence", type=float, default=None, help="Optional score cutoff")
 
     return parser
 
@@ -591,6 +661,81 @@ def _run_record(service: LegionService, args: argparse.Namespace, clock: SystemC
     return EXIT_OK
 
 
+def _run_decide(state_dir: Path, args: argparse.Namespace) -> int:
+    payload = execute_decide_command(
+        route_id=args.route_id,
+        questions_path=args.questions,
+        state_file=args.state,
+        state_json=args.state_json,
+        lockfile_path=args.lockfile,
+        raw_mode=args.raw,
+        sensitivity=Sensitivity(args.sensitivity),
+        timeout_sec=args.timeout_sec,
+        telemetry_path=state_dir / "telemetry" / "decisions.jsonl",
+    )
+    if args.as_json:
+        _print_json(payload)
+    else:
+        print(
+            f"Decision route={payload['route_id']} model={payload['model_version_id']} "
+            f"tokens={payload['input_tokens']} calibrated={payload['calibrated']}"
+        )
+        gates = payload["gates"]
+        if gates is not None:
+            for kind in ("nouls", "choices", "scores"):
+                for q_id, gate in gates[kind].items():
+                    print(f"  {kind[:-1]}:{q_id} -> {gate['outcome']}")
+    return EXIT_OK
+
+
+def _run_calibrate(args: argparse.Namespace) -> int:
+    q_hash = (
+        args.question_prompt_hash
+        if args.question_prompt_hash is not None
+        else load_questions_file(args.questions).question_prompt_hash
+    )
+    traces = load_labeled_traces(args.traces)
+    report = calibrate_traces(
+        traces,
+        route_id=args.route_id,
+        question_prompt_hash=q_hash,
+        model_version_id=args.model_version_id,
+        max_escalation_rate=args.max_escalation_rate,
+        choice_tau_confidence=args.choice_tau_confidence,
+        score_tau_confidence=args.score_tau_confidence,
+        enforce_ece_bound=True,
+    )
+    out_path = write_lockfile(
+        report.lockfile,
+        args.out_dir / lockfile_filename(args.route_id, args.model_version_id),
+    )
+    if args.as_json:
+        _print_json(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "lockfile_path": str(out_path),
+                "lockfile": lockfile_to_dict(report.lockfile),
+                "brier_score": report.brier_score,
+                "selected_operating_point": {
+                    "tau_low": report.selected_operating_point.tau_low,
+                    "tau_high": report.selected_operating_point.tau_high,
+                    "escalation_rate": report.selected_operating_point.escalation_rate,
+                    "auto_accuracy": report.selected_operating_point.auto_accuracy,
+                },
+            }
+        )
+    else:
+        print(f"Wrote calibration lockfile: {out_path}")
+        print(
+            f"N={report.lockfile.n_samples} | ECE={report.lockfile.ece_measured:.4f} | "
+            f"Brier={report.brier_score:.4f} | "
+            f"tau_low={report.selected_operating_point.tau_low} | "
+            f"tau_high={report.selected_operating_point.tau_high}"
+        )
+        print(format_reliability_table(report.reliability_bins))
+    return EXIT_OK
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     has_separator = "--" in raw_argv
@@ -643,6 +788,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_report(service, args)
         if args.command == "exec":
             return _run_exec(service, args, passthrough_cmd)
+        if args.command == "decide":
+            return _run_decide(state_dir, args)
+        if args.command == "calibrate":
+            return _run_calibrate(args)
         raise InvalidInputError(f"Unsupported command: {args.command}")
     except LegionError as exc:
         if args.as_json:
