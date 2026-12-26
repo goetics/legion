@@ -12,11 +12,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
+from legion.config import load_secret_env
 from legion.decisions.types import (
     GEMINI_DECISION_2_CAPABILITIES,
     GEMINI_DECISION_2_MODEL_ID,
@@ -59,7 +60,7 @@ class DecisionTransport(Protocol):
 
 
 class UrllibDecisionTransport:
-    """Stdlib urllib.request HTTPS transport with zero third-party dependencies."""
+    """Stdlib urllib.request HTTPS transport shared by the Gemini endpoints."""
 
     def post_json(
         self,
@@ -71,7 +72,7 @@ class UrllibDecisionTransport:
     ) -> tuple[int, str]:
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme != "https":
-            raise DecisionValidationError(f"Decision endpoint must use https://, got {parsed.scheme!r}")
+            raise DecisionValidationError(f"Endpoint must use https://, got {parsed.scheme!r}")
 
         data = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(url, data=data, headers=dict(headers), method="POST")  # noqa: S310
@@ -84,23 +85,19 @@ class UrllibDecisionTransport:
                 body = exc.read().decode("utf-8", errors="replace")
             except TimeoutError as read_exc:
                 raise DecisionTimeoutError(
-                    f"OpenRouter decision error body read timed out after {timeout_sec}s"
+                    f"Error body read timed out after {timeout_sec}s", status_code=exc.code
                 ) from read_exc
             except (http.client.HTTPException, OSError) as read_exc:
-                raise DecisionTransportError(
-                    f"OpenRouter decision error body read failed: {read_exc}"
-                ) from read_exc
+                raise DecisionTransportError("Error body read failed", status_code=exc.code) from read_exc
             return int(exc.code), body
         except TimeoutError as exc:
-            raise DecisionTimeoutError(f"OpenRouter decision request timed out after {timeout_sec}s") from exc
+            raise DecisionTimeoutError(f"Request timed out after {timeout_sec}s") from exc
         except urllib.error.URLError as exc:
             if isinstance(exc.reason, TimeoutError):
-                raise DecisionTimeoutError(
-                    f"OpenRouter decision request timed out after {timeout_sec}s"
-                ) from exc
-            raise DecisionTransportError(f"OpenRouter decision transport failure: {exc.reason}") from exc
+                raise DecisionTimeoutError(f"Request timed out after {timeout_sec}s") from exc
+            raise DecisionTransportError("HTTP transport failure") from exc
         except (http.client.HTTPException, OSError) as exc:
-            raise DecisionTransportError(f"OpenRouter decision transport failure: {exc}") from exc
+            raise DecisionTransportError("HTTP transport failure") from exc
 
 
 @dataclass(frozen=True)
@@ -112,6 +109,8 @@ class DecisionTelemetryEvent:
     latency_ms: float
     outcome: str
     error_code: str | None = None
+    provider_surface: str | None = None
+    failover_reason: str | None = None
 
     def to_record(self) -> dict[str, Any]:
         return {
@@ -122,6 +121,8 @@ class DecisionTelemetryEvent:
             "latency_ms": self.latency_ms,
             "outcome": self.outcome,
             "error_code": self.error_code,
+            "provider_surface": self.provider_surface,
+            "failover_reason": self.failover_reason,
         }
 
 
@@ -187,14 +188,13 @@ def _coerce_sensitivity(value: Sensitivity | str) -> Sensitivity:
         raise DecisionValidationError(f"Unknown sensitivity tier: {value!r}") from exc
 
 
-def build_openrouter_request_payload(
+def build_decision_questions(
     *,
-    state: str | Mapping[str, object],
     nouls: Mapping[str, NoulQuestion],
     choices: Mapping[str, ChoiceQuestion],
     scores: Mapping[str, ScoreQuestion],
 ) -> dict[str, object]:
-    """Serialize a validated decision batch to OpenRouter's verified /api/v1/decisions wire format."""
+    """Serialize the question types common to both Decision 2 endpoints."""
     questions: dict[str, object] = {}
 
     for q_id, noul in nouls.items():
@@ -221,11 +221,21 @@ def build_openrouter_request_payload(
             "criteria": list(score.levels),
         }
 
+    return questions
+
+
+def build_openrouter_request_payload(
+    *,
+    state: str | Mapping[str, object],
+    nouls: Mapping[str, NoulQuestion],
+    choices: Mapping[str, ChoiceQuestion],
+    scores: Mapping[str, ScoreQuestion],
+) -> dict[str, object]:
     return {
         "model": GEMINI_DECISION_2_MODEL_ID,
         "provider": {"data_collection": "deny"},
         "state": state,
-        "questions": questions,
+        "questions": build_decision_questions(nouls=nouls, choices=choices, scores=scores),
     }
 
 
@@ -246,26 +256,43 @@ def parse_openrouter_response(
     if not isinstance(parsed, dict):
         raise DecisionSchemaError("OpenRouter response root must be a JSON object")
 
+    return parse_decision_batch(
+        parsed,
+        nouls=nouls,
+        choices=choices,
+        scores=scores,
+        expected_model_version_id=expected_model_version_id,
+    )
+
+
+def parse_decision_batch(
+    parsed: dict[str, Any],
+    *,
+    nouls: Mapping[str, NoulQuestion],
+    choices: Mapping[str, ChoiceQuestion],
+    scores: Mapping[str, ScoreQuestion],
+    expected_model_version_id: str | None = GEMINI_DECISION_2_SNAPSHOT_ID,
+) -> DecisionBatchResponse:
     model_raw = parsed.get("model")
     if not isinstance(model_raw, str) or not model_raw.strip():
-        raise DecisionSchemaError("OpenRouter response missing non-empty 'model' snapshot identifier")
+        raise DecisionSchemaError("Decision response missing non-empty 'model' snapshot identifier")
     model_version_id = model_raw.strip()
     if expected_model_version_id is not None and model_version_id != expected_model_version_id:
         raise DecisionSchemaError(
-            f"OpenRouter response model snapshot mismatch: expected {expected_model_version_id!r}, "
+            f"Decision response model snapshot mismatch: expected {expected_model_version_id!r}, "
             f"got {model_version_id!r}"
         )
 
     answers = parsed.get("answers")
     if not isinstance(answers, dict):
-        raise DecisionSchemaError("OpenRouter response missing 'answers' object")
+        raise DecisionSchemaError("Decision response missing 'answers' object")
 
     usage = parsed.get("usage")
     if not isinstance(usage, dict):
-        raise DecisionSchemaError("OpenRouter response missing 'usage' object")
+        raise DecisionSchemaError("Decision response missing 'usage' object")
     input_tokens_raw = usage.get("input_tokens")
     if isinstance(input_tokens_raw, bool) or not isinstance(input_tokens_raw, int) or input_tokens_raw < 0:
-        raise DecisionSchemaError("OpenRouter response usage.input_tokens must be a non-negative integer")
+        raise DecisionSchemaError("Decision response usage.input_tokens must be a non-negative integer")
 
     noul_results: dict[str, NoulResult] = {}
     for q_id in nouls:
@@ -423,6 +450,7 @@ class OpenRouterDecisionClient:
             latency_ms=round(latency_ms, 3),
             outcome=outcome,
             error_code=error_code,
+            provider_surface="openrouter_fallback",
         )
         self._telemetry.append(event)
 
@@ -430,7 +458,7 @@ class OpenRouterDecisionClient:
         key = (
             self._api_key
             if self._api_key is not None
-            else (os.environ.get("LEGION_OPENROUTER_API_KEY") or os.environ.get("OPENROUTER_API_KEY"))
+            else load_secret_env(("LEGION_OPENROUTER_API_KEY", "OPENROUTER_API_KEY"))
         )
         if not key or not key.strip():
             raise DecisionAuthError(
@@ -493,9 +521,8 @@ class OpenRouterDecisionClient:
             if status in {401, 403}:
                 raise DecisionAuthError(f"OpenRouter decision authentication failed (HTTP {status})")
             if status != 200:
-                snippet = raw_body.strip().replace("\n", " ")[:200]
                 raise DecisionTransportError(
-                    f"OpenRouter decision endpoint returned HTTP {status}: {snippet}"
+                    f"OpenRouter decision endpoint returned HTTP {status}", status_code=status
                 )
 
             response = parse_openrouter_response(
@@ -523,4 +550,4 @@ class OpenRouterDecisionClient:
             latency_ms=(time.monotonic() - t0) * 1000.0,
             outcome="ok",
         )
-        return response
+        return replace(response, provider_surface="openrouter_fallback")

@@ -55,9 +55,21 @@ class DecisionAuthError(DecisionError):
 
 
 class DecisionTransportError(DecisionError):
-    """Raised on network or non-200 HTTP failures with zero silent fallback."""
+    """Network or HTTP failure with optional provider status metadata."""
 
     error_code: str = "DECISION_TRANSPORT_ERROR"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        error_status: str | None = None,
+        error_code: str | None = None,
+    ) -> None:
+        super().__init__(message, error_code=error_code)
+        self.status_code = status_code
+        self.error_status = error_status
 
 
 class DecisionTimeoutError(DecisionTransportError):
@@ -158,6 +170,8 @@ class DecisionBatchResponse:
     choices: Mapping[str, ChoiceResult]
     scores: Mapping[str, ScoreResult]
     input_tokens: int
+    provider_surface: str | None = None
+    failover_reason: str | None = None
 
 
 class DecisionClient(Protocol):

@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** `2026-12-25`
-- **Decision:** Adopt single-provider **`google/gemini-decision-2`** via OpenRouter (`POST /api/v1/decisions`) behind a thin capability-flagged `DecisionClient` `Protocol` (`GEMINI-ONLY` baseline). Defer `TypeSafe Jev 1.16.0 (LTSafe)` and dual-model routing/cascades until an explicit review trigger fires.
+- **Decision:** Use **`google/gemini-decision-2`** through `FailoverDecisionClient` with Google Direct first and OpenRouter as the fallback. Defer `TypeSafe Jev 1.16.0 (LTSafe)` and dual-model routing/cascades until an explicit review trigger fires.
 
 ---
 
@@ -24,12 +24,14 @@ Under `legion`'s expected volume (`5K–50K` billed shared-input requests/month 
 
 1. **Single-Provider Baseline (`google/gemini-decision-2`):**
    - Implement `src/legion/decisions/` using stdlib `urllib.request` with zero new third-party runtime dependencies.
-   - Always pin `model = "google/gemini-decision-2"` and send `provider = {"data_collection": "deny"}`.
+   - `GoogleDirectDecisionClient` posts `model = "gemini-decision-2"`, serialized string `input`, and `questions` (folding `noul` `true_criteria`/`false_criteria` into `instructions`, matching the live-verified `2026-12-25` wire contract where `usage.total_input_tokens` is returned and top-level `model` is omitted) to `https://generativelanguage.googleapis.com/v1beta/decisions`. `OpenRouterDecisionClient` sends the same questions with `state`, `model = "google/gemini-decision-2"`, and `provider = {"data_collection": "deny"}`.
+   - The default `direct_first` mode permits one fallback on a missing Google key, HTTP 402, 404, 429 or 5xx, resource exhaustion, an explicitly unavailable model or endpoint, timeout, or transport failure. Set `GEMINI_API_ROUTING_MODE` to `direct_only` or `openrouter_only` to select one endpoint.
    - Batch all independent questions for a shared state into a single `evaluate()` call (compensating for lack of context caching).
    - Hard-reject (`SensitivityError`) any call under `sensitivity == "local_only"` before reading credentials or touching the network.
-   - **Zero silent fallback:** raise typed `DecisionError` subclasses on HTTP, timeout, auth, or schema failures so callers fail closed or escalate explicitly to System 2.
+   - HTTP 400, 401, 403, validation errors, and invalid HTTP 200 responses fail closed. Each evaluation records the final `provider_surface`, `model_version_id`, and any `failover_reason` in one bounded telemetry record.
 
 2. **Strict Calibration Lockfile Invariants:**
+   - Normalize Google's `gemini-decision-2-20261215` (or omitted `model` on live `/v1beta/decisions`) to `google/gemini-decision-2-20261215` before checking the pinned snapshot; any explicit drifted or conflicting `model`/`modelVersion` raises `DecisionSchemaError` before any gate runs.
    - Every decision-gated branch must verify a `CalibrationLockfile` checking **all three** fields: `(route_id, question_prompt_hash, model_version_id)` plus `ece_measured <= 0.05` and `n_samples >= 100`.
    - Fail closed (`CalibrationLockfileError`) on any mismatch, version bump, or prompt change until offline recalibration (`python -m legion.decisions.calibrate`) passes.
 

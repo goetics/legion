@@ -7,12 +7,24 @@ import os
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from legion.domain.errors import ConfigError
 from legion.domain.models import AssuranceTier, ModelResolution, Provider, QuotaProvider, TaskKind
 
 CATALOG_REVISION = "roles.toml@2026-12-16"
+GeminiRoutingMode = Literal["direct_first", "direct_only", "openrouter_only"]
+
+
+def validate_gemini_routing_mode(value: object) -> GeminiRoutingMode:
+    if value == "direct_first":
+        return "direct_first"
+    if value == "direct_only":
+        return "direct_only"
+    if value == "openrouter_only":
+        return "openrouter_only"
+    raise ConfigError("Gemini routing_mode must be direct_first, direct_only, or openrouter_only")
+
 
 _DEFAULT_EST_TOKENS: dict[TaskKind, int] = {
     TaskKind.IMPLEMENTATION: 80_000,
@@ -223,6 +235,7 @@ class LegionConfig:
     )
     exec_heartbeat_fraction: float = 0.33
     exec_kill_grace_sec: float = 5.0
+    gemini_routing_mode: GeminiRoutingMode = "direct_first"
 
     def allowed_binaries_for(self, provider: Provider) -> tuple[str, ...]:
         return self.exec_allowed_binaries.get(provider, ())
@@ -269,6 +282,60 @@ def resolve_config_path(override: Path | None = None) -> Path | None:
     xdg = os.environ.get("XDG_CONFIG_HOME")
     default_path = (Path(xdg).expanduser() if xdg else Path.home() / ".config") / "legion" / "config.toml"
     return default_path if default_path.is_file() else None
+
+
+def resolve_secrets_path(override: Path | None = None) -> Path | None:
+    if override is not None:
+        return override.expanduser()
+    env_secrets = os.environ.get("LEGION_SECRETS_FILE")
+    if env_secrets:
+        return Path(env_secrets).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    default_path = (Path(xdg).expanduser() if xdg else Path.home() / ".config") / "legion" / "secrets.env"
+    return default_path if default_path.is_file() else None
+
+
+def _parse_secrets_env(raw: str) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("export "):
+            stripped = stripped[7:].strip()
+        if "=" not in stripped:
+            continue
+        key, value = stripped.split("=", 1)
+        key = key.strip()
+        value = value.strip()
+        if not key:
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        if value:
+            parsed[key] = value
+    return parsed
+
+
+def load_secret_env(names: tuple[str, ...], *, secrets_path: Path | None = None) -> str | None:
+    """Resolve the first non-empty secret from process env, falling back to secrets.env."""
+    for name in names:
+        val = os.environ.get(name, "").strip()
+        if val:
+            return val
+    resolved = resolve_secrets_path(secrets_path)
+    if resolved is None or not resolved.is_file():
+        return None
+    try:
+        raw = resolved.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    file_env = _parse_secrets_env(raw)
+    for name in names:
+        val = file_env.get(name, "").strip()
+        if val:
+            return val
+    return None
 
 
 def _get_positive_int(data: dict[str, Any], key: str, default: int, *, minimum: int = 0) -> int:
@@ -359,7 +426,11 @@ def _parse_allowed_binaries(raw_bins: Any) -> dict[Provider, tuple[str, ...]]:
 def load_config(path: Path | None = None) -> LegionConfig:
     resolved = resolve_config_path(path)
     if resolved is None:
-        return LegionConfig()
+        return LegionConfig(
+            gemini_routing_mode=validate_gemini_routing_mode(
+                os.environ.get("GEMINI_API_ROUTING_MODE", "direct_first")
+            )
+        )
     if not resolved.is_file():
         raise ConfigError(f"Config file not found: {resolved}")
     try:
@@ -370,6 +441,9 @@ def load_config(path: Path | None = None) -> LegionConfig:
     quota_sec = raw.get("quota", {})
     routing_sec = raw.get("routing", {})
     exec_sec = raw.get("exec", {})
+    gemini_sec = raw.get("gemini", {})
+    if not isinstance(gemini_sec, dict):
+        raise ConfigError("Config [gemini] must be a table")
     if not isinstance(quota_sec, dict) or not isinstance(routing_sec, dict) or not isinstance(exec_sec, dict):
         raise ConfigError("Config sections [quota], [routing], and [exec] must be tables")
 
@@ -404,4 +478,7 @@ def load_config(path: Path | None = None) -> LegionConfig:
         exec_allowed_binaries=_parse_allowed_binaries(exec_sec.get("allowed_binaries")),
         exec_heartbeat_fraction=heartbeat_fraction,
         exec_kill_grace_sec=_get_finite_float(exec_sec, "kill_grace_sec", 5.0),
+        gemini_routing_mode=validate_gemini_routing_mode(
+            os.environ.get("GEMINI_API_ROUTING_MODE", gemini_sec.get("routing_mode", "direct_first"))
+        ),
     )

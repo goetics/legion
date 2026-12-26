@@ -1,4 +1,4 @@
-"""Single-provider System One decision client package (ADR-DECISION-001)."""
+"""Gemini Decision 2 clients and calibration gates (ADR-DECISION-001)."""
 
 from __future__ import annotations
 
@@ -13,6 +13,12 @@ from legion.decisions.gates import (
     evaluate_choice_gate,
     evaluate_noul_gate,
     evaluate_score_gate,
+)
+from legion.decisions.google_direct import (
+    GEMINI_DECISION_2_DIRECT_MODEL_ID,
+    GOOGLE_DIRECT_DECISIONS_URL,
+    FailoverDecisionClient,
+    GoogleDirectDecisionClient,
 )
 from legion.decisions.lockfile import (
     MAX_CALIBRATION_ECE,
@@ -64,8 +70,10 @@ from legion.decisions.types import (
 
 __all__ = [
     "GEMINI_DECISION_2_CAPABILITIES",
+    "GEMINI_DECISION_2_DIRECT_MODEL_ID",
     "GEMINI_DECISION_2_MODEL_ID",
     "GEMINI_DECISION_2_SNAPSHOT_ID",
+    "GOOGLE_DIRECT_DECISIONS_URL",
     "MAX_CALIBRATION_ECE",
     "MIN_CALIBRATION_SAMPLES",
     "OPENROUTER_DECISIONS_URL",
@@ -88,7 +96,9 @@ __all__ = [
     "DecisionTransport",
     "DecisionTransportError",
     "DecisionValidationError",
+    "FailoverDecisionClient",
     "GateOutcome",
+    "GoogleDirectDecisionClient",
     "Modality",
     "NoulGateDecision",
     "NoulQuestion",

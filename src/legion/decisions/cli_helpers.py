@@ -12,8 +12,9 @@ from legion.decisions.gates import (
     evaluate_noul_gate,
     evaluate_score_gate,
 )
+from legion.decisions.google_direct import FailoverDecisionClient
 from legion.decisions.lockfile import load_lockfile, verify_lockfile
-from legion.decisions.openrouter import DecisionTransport, OpenRouterDecisionClient
+from legion.decisions.openrouter import DecisionTransport
 from legion.decisions.types import (
     ChoiceQuestion,
     DecisionValidationError,
@@ -167,7 +168,7 @@ def execute_decide_command(
     batch = load_questions_file(questions_path)
     state = load_state_input(state_file=state_file, state_json=state_json)
 
-    client = OpenRouterDecisionClient(
+    client = FailoverDecisionClient(
         sensitivity=sensitivity,
         route_id=route_id,
         transport=transport,
@@ -250,6 +251,8 @@ def execute_decide_command(
         "route_id": route_id,
         "question_prompt_hash": batch.question_prompt_hash,
         "model_version_id": response.model_version_id,
+        "provider_surface": response.provider_surface,
+        "failover_reason": response.failover_reason,
         "input_tokens": response.input_tokens,
         "calibrated": lockfile is not None,
         "nouls": {

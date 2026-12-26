@@ -22,6 +22,20 @@ Quota-aware routing, atomic leases, and DuckDB telemetry for multi-agent coding 
 
 Campaign decomposition, worktree orchestration, and agent prompts live in [goetics/ars](https://github.com/goetics/ars). An async Streamable HTTP MCP control plane (`legion serve --mcp`) is planned for M4.
 
+## Gemini transport
+
+For `google/gemini-*` work, use the `agy` harness when it covers the task. Programmatic calls through `GeminiApiClient` and `legion decide` default to `google_direct_then_openrouter`. They try Google Direct first and use OpenRouter for eligible failures. Worker selection still prefers PRIME for `nonsensitive` tasks and balances Codex and `agy` as equal peers by quota.
+
+Set `routing_mode` under `[gemini]` in `config.toml`. The `GEMINI_API_ROUTING_MODE` environment variable overrides the file.
+
+| Mode | API behavior |
+| --- | --- |
+| `direct_first` (default) | Try Google Direct, then OpenRouter on a missing Google key, billing or quota failure, unavailable model or endpoint, server error, timeout, or connection failure. |
+| `direct_only` | Use Google Direct exclusively. |
+| `openrouter_only` | Use OpenRouter exclusively with data collection denied. |
+
+Google uses `GEMINI_API_KEY` or `GOOGLE_API_KEY`. OpenRouter uses `LEGION_OPENROUTER_API_KEY` or `OPENROUTER_API_KEY`. When unset in the environment, `legion` falls back to `$XDG_CONFIG_HOME/legion/secrets.env` (`~/.config/legion/secrets.env`, `chmod 600`, overridable via `LEGION_SECRETS_FILE`) without mutating process env. HTTP 400, 401, 403 and malformed successful responses stop the request. Both APIs reject `local_only` before reading credentials or `secrets.env`.
+
 ## Install
 
 ```bash
