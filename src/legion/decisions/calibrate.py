@@ -18,7 +18,7 @@ from legion.decisions.lockfile import (
     write_lockfile,
 )
 from legion.decisions.types import (
-    GEMINI_DECISION_2_MODEL_ID,
+    GEMINI_DECISION_2_SNAPSHOT_ID,
     CalibrationLockfile,
     CalibrationLockfileError,
 )
@@ -240,11 +240,14 @@ def select_noul_operating_point(
     if not points:
         raise InvalidInputError("Cannot select operating point from empty sweep")
     eligible = [p for p in points if p.auto_accuracy is not None and p.escalation_rate <= max_escalation_rate]
-    candidates = eligible or [p for p in points if p.auto_accuracy is not None]
-    if not candidates:
-        return points[0]
+    if not eligible:
+        min_esc = min(p.escalation_rate for p in points)
+        raise CalibrationLockfileError(
+            f"No operating point satisfies max_escalation_rate={max_escalation_rate:.4f} "
+            f"(minimum observed escalation_rate={min_esc:.4f})"
+        )
     return max(
-        candidates,
+        eligible,
         key=lambda p: (
             p.auto_accuracy if p.auto_accuracy is not None else -1.0,
             -p.escalation_rate,
@@ -257,7 +260,7 @@ def calibrate_traces(
     *,
     route_id: str,
     question_prompt_hash: str,
-    model_version_id: str = GEMINI_DECISION_2_MODEL_ID,
+    model_version_id: str = GEMINI_DECISION_2_SNAPSHOT_ID,
     num_bins: int = DEFAULT_NUM_BINS,
     max_escalation_rate: float = 0.20,
     choice_tau_confidence: float | None = None,
@@ -271,8 +274,8 @@ def calibrate_traces(
         )
 
     bins = compute_reliability_bins(traces, num_bins=num_bins)
-    ece = round(compute_ece(bins, len(traces)), 6)
-    brier = round(compute_brier_score(traces), 6)
+    ece = compute_ece(bins, len(traces))
+    brier = compute_brier_score(traces)
     points = sweep_noul_operating_points(traces)
     selected = select_noul_operating_point(points, max_escalation_rate=max_escalation_rate)
 
@@ -334,8 +337,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--model-version-id",
         type=str,
-        default=GEMINI_DECISION_2_MODEL_ID,
-        help=f"Pinned model version ID (default: {GEMINI_DECISION_2_MODEL_ID})",
+        default=GEMINI_DECISION_2_SNAPSHOT_ID,
+        help=f"Pinned model snapshot ID (default: {GEMINI_DECISION_2_SNAPSHOT_ID})",
     )
     parser.add_argument("--out-dir", type=Path, default=Path(), help="Directory to write lockfile JSON")
     parser.add_argument(

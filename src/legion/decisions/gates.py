@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 
+from legion.decisions.lockfile import verify_lockfile
 from legion.decisions.types import (
     CalibrationLockfile,
     CalibrationLockfileError,
@@ -69,8 +70,21 @@ def _require_unit_float(value: float, field_name: str, *, is_lockfile: bool) -> 
     return float(value)
 
 
-def evaluate_noul_gate(result: NoulResult, lockfile: CalibrationLockfile) -> NoulGateDecision:
-    """Apply 3-band binary noul gating: >= tau_high ACCEPT, <= tau_low REJECT, middle ESCALATE."""
+def evaluate_noul_gate(
+    result: NoulResult,
+    lockfile: CalibrationLockfile,
+    *,
+    route_id: str,
+    question_prompt_hash: str,
+    model_version_id: str,
+) -> NoulGateDecision:
+    """Verify lockfile and apply 3-band binary noul gating."""
+    verify_lockfile(
+        lockfile,
+        route_id=route_id,
+        question_prompt_hash=question_prompt_hash,
+        model_version_id=model_version_id,
+    )
     if lockfile.noul_tau_low is None or lockfile.noul_tau_high is None:
         raise CalibrationLockfileError(
             "Lockfile must define both noul_tau_low and noul_tau_high for noul gating"
@@ -97,9 +111,18 @@ def evaluate_choice_gate[T](
     result: ChoiceResult,
     lockfile: CalibrationLockfile,
     *,
+    route_id: str,
+    question_prompt_hash: str,
+    model_version_id: str,
     allowed_handlers: Mapping[str, T],
 ) -> ChoiceGateDecision[T]:
-    """Apply 2-band multiclass choice gating with mandatory 'other' precedence and closed allowlist."""
+    """Verify lockfile and apply 2-band choice gating with mandatory 'other' precedence."""
+    verify_lockfile(
+        lockfile,
+        route_id=route_id,
+        question_prompt_hash=question_prompt_hash,
+        model_version_id=model_version_id,
+    )
     if lockfile.choice_tau_confidence is None:
         raise CalibrationLockfileError("Lockfile must define choice_tau_confidence for choice gating")
     tau_conf = _require_unit_float(lockfile.choice_tau_confidence, "choice_tau_confidence", is_lockfile=True)
@@ -129,8 +152,21 @@ def evaluate_choice_gate[T](
     )
 
 
-def evaluate_score_gate(result: ScoreResult, lockfile: CalibrationLockfile) -> ScoreGateDecision:
-    """Require spread-aware confidence >= score_tau_confidence before branching on expected_score."""
+def evaluate_score_gate(
+    result: ScoreResult,
+    lockfile: CalibrationLockfile,
+    *,
+    route_id: str,
+    question_prompt_hash: str,
+    model_version_id: str,
+) -> ScoreGateDecision:
+    """Verify lockfile and require spread-aware confidence >= score_tau_confidence."""
+    verify_lockfile(
+        lockfile,
+        route_id=route_id,
+        question_prompt_hash=question_prompt_hash,
+        model_version_id=model_version_id,
+    )
     if lockfile.score_tau_confidence is None:
         raise CalibrationLockfileError("Lockfile must define score_tau_confidence for score gating")
     tau_conf = _require_unit_float(lockfile.score_tau_confidence, "score_tau_confidence", is_lockfile=True)
@@ -231,5 +267,10 @@ class CachedDecisionClient:
             scores=scores,
             timeout_sec=timeout_sec,
         )
+        if response.model_version_id != self._client.capabilities.model_version_id:
+            raise DecisionSchemaError(
+                "Provider response model_version_id mismatch against client capabilities: "
+                f"expected {self._client.capabilities.model_version_id!r}, got {response.model_version_id!r}"
+            )
         self._cache.put(key, response)
         return response

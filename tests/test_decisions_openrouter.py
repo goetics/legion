@@ -1,19 +1,23 @@
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import urllib.request
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 import pytest
 
 from legion.decisions.openrouter import (
     OPENROUTER_DECISIONS_URL,
     OpenRouterDecisionClient,
+    UrllibDecisionTransport,
 )
 from legion.decisions.types import (
     GEMINI_DECISION_2_MODEL_ID,
+    GEMINI_DECISION_2_SNAPSHOT_ID,
     ChoiceQuestion,
     DecisionAuthError,
     DecisionSchemaError,
@@ -217,10 +221,92 @@ def test_openrouter_adapter_raises_typed_errors_with_zero_silent_fallback(
     with pytest.raises(DecisionSchemaError):
         client_bad_json.evaluate(state="ok", nouls=nouls)
 
-    partial = json.dumps({"model": GEMINI_DECISION_2_MODEL_ID, "answers": {}, "usage": {"input_tokens": 1}})
+    partial = json.dumps(
+        {"model": GEMINI_DECISION_2_SNAPSHOT_ID, "answers": {}, "usage": {"input_tokens": 1}}
+    )
     client_missing = OpenRouterDecisionClient(api_key="k", transport=_FakeTransport(status=200, body=partial))
     with pytest.raises(DecisionSchemaError):
         client_missing.evaluate(state="ok", nouls=nouls, choices=choices, scores=scores)
+
+
+def test_openrouter_rejects_missing_or_drifted_model_and_contradictory_answers() -> None:
+    fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    nouls, choices, scores = _fixture_questions()
+
+    # Missing model field must fail closed (never silently substitute alias).
+    no_model = json.loads(json.dumps(fixture["response"]))
+    del no_model["model"]
+    with pytest.raises(DecisionSchemaError):
+        OpenRouterDecisionClient(
+            api_key="k",
+            transport=_FakeTransport(status=200, body=json.dumps(no_model)),
+        ).evaluate(state="ok", nouls=nouls, choices=choices, scores=scores)
+
+    # Drifted snapshot model must fail closed.
+    drifted = json.loads(json.dumps(fixture["response"]))
+    drifted["model"] = "google/gemini-decision-2-20990101"
+    with pytest.raises(DecisionSchemaError):
+        OpenRouterDecisionClient(
+            api_key="k",
+            transport=_FakeTransport(status=200, body=json.dumps(drifted)),
+        ).evaluate(state="ok", nouls=nouls, choices=choices, scores=scores)
+
+    # Contradictory choice distribution (missing keys / choice != argmax / confidence mismatch).
+    bad_choice = json.loads(json.dumps(fixture["response"]))
+    bad_choice["answers"]["next_action"]["probabilities"] = {"other": 1.0}
+    with pytest.raises(DecisionSchemaError):
+        OpenRouterDecisionClient(
+            api_key="k",
+            transport=_FakeTransport(status=200, body=json.dumps(bad_choice)),
+        ).evaluate(state="ok", nouls=nouls, choices=choices, scores=scores)
+
+    # Out-of-bounds score (999 on 3 levels) must fail closed.
+    bad_score = json.loads(json.dumps(fixture["response"]))
+    bad_score["answers"]["readiness"]["score"] = 999.0
+    with pytest.raises(DecisionSchemaError):
+        OpenRouterDecisionClient(
+            api_key="k",
+            transport=_FakeTransport(status=200, body=json.dumps(bad_score)),
+        ).evaluate(state="ok", nouls=nouls, choices=choices, scores=scores)
+
+
+def test_sensitivity_error_preserved_when_error_telemetry_fails(tmp_path: Path) -> None:
+    nouls, _, _ = _fixture_questions()
+    # Oversized route_id triggers serialize_bounded_record InvalidInputError inside error telemetry.
+    client = OpenRouterDecisionClient(
+        sensitivity=Sensitivity.LOCAL_ONLY,
+        route_id="r" * 5000,
+        transport=_FakeTransport(),
+        telemetry_path=tmp_path / "decisions.jsonl",
+    )
+    with pytest.raises(SensitivityError):
+        client.evaluate(state="secret", nouls=nouls)
+
+
+def test_urllib_transport_wraps_incomplete_read_into_transport_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _BrokenResp:
+        status = 200
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            raise http.client.IncompleteRead(b'{"partial":')
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda req, timeout=10.0: _BrokenResp())
+    transport = UrllibDecisionTransport()
+    with pytest.raises(DecisionTransportError):
+        transport.post_json(
+            OPENROUTER_DECISIONS_URL,
+            headers={"Authorization": "Bearer k"},
+            payload={"model": GEMINI_DECISION_2_MODEL_ID},
+            timeout_sec=5.0,
+        )
 
 
 @pytest.mark.skipif(

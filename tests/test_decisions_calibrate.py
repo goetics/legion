@@ -17,7 +17,7 @@ from legion.decisions.calibrate import (
     sweep_noul_operating_points,
 )
 from legion.decisions.lockfile import load_lockfile, verify_lockfile
-from legion.decisions.types import GEMINI_DECISION_2_MODEL_ID, CalibrationLockfileError
+from legion.decisions.types import GEMINI_DECISION_2_SNAPSHOT_ID, CalibrationLockfileError
 from legion.domain.errors import EXIT_INVALID_INPUT, EXIT_OK, InvalidInputError
 
 
@@ -85,7 +85,7 @@ def test_calibrate_cli_writes_verified_lockfile(tmp_path: Path, capsys: pytest.C
             "--question-prompt-hash",
             q_hash,
             "--model-version-id",
-            GEMINI_DECISION_2_MODEL_ID,
+            GEMINI_DECISION_2_SNAPSHOT_ID,
             "--out-dir",
             str(out_dir),
             "--choice-tau-confidence",
@@ -98,7 +98,7 @@ def test_calibrate_cli_writes_verified_lockfile(tmp_path: Path, capsys: pytest.C
     assert exit_code == EXIT_OK
     payload = json.loads(capsys.readouterr().out)
     written_path = Path(payload["lockfile_path"])
-    assert written_path.name == "calibration.merge-gate.google_gemini-decision-2.json"
+    assert written_path.name == "calibration.merge-gate.google_gemini-decision-2-20261215.json"
     assert written_path.exists()
 
     loaded = load_lockfile(written_path)
@@ -106,7 +106,7 @@ def test_calibrate_cli_writes_verified_lockfile(tmp_path: Path, capsys: pytest.C
         loaded,
         route_id="merge-gate",
         question_prompt_hash=q_hash,
-        model_version_id=GEMINI_DECISION_2_MODEL_ID,
+        model_version_id=GEMINI_DECISION_2_SNAPSHOT_ID,
     )
     assert loaded.n_samples == 200
     assert loaded.ece_measured == pytest.approx(0.0, abs=1e-6)
@@ -135,3 +135,27 @@ def test_calibrate_cli_returns_nonzero_on_miscalibrated_traces(
     assert code == EXIT_INVALID_INPUT
     err_payload = json.loads(capsys.readouterr().err)
     assert err_payload["error"] == "CALIBRATION_LOCKFILE_ERROR"
+
+
+def test_calibration_preserves_full_ece_precision_and_enforces_escalation_cap() -> None:
+    # 100 predictions at 0.5500004 with 50% positive rate -> ECE = 0.0500004 > 0.05 must NOT round down.
+    borderline = [LabeledTrace(probability=0.5500004, label=i % 2) for i in range(100)]
+    with pytest.raises(CalibrationLockfileError):
+        calibrate_traces(
+            borderline,
+            route_id="borderline-route",
+            question_prompt_hash="e" * 64,
+            max_escalation_rate=1.0,
+            enforce_ece_bound=True,
+        )
+
+    # 100 balanced predictions at 0.5 -> 100% escalation across all sweep margins; 20% cap must fail closed.
+    all_mid = [LabeledTrace(probability=0.5, label=i % 2) for i in range(100)]
+    with pytest.raises(CalibrationLockfileError):
+        calibrate_traces(
+            all_mid,
+            route_id="mid-route",
+            question_prompt_hash="f" * 64,
+            max_escalation_rate=0.20,
+            enforce_ece_bound=True,
+        )

@@ -37,6 +37,7 @@ from legion.decisions.openrouter import (
 from legion.decisions.types import (
     GEMINI_DECISION_2_CAPABILITIES,
     GEMINI_DECISION_2_MODEL_ID,
+    GEMINI_DECISION_2_SNAPSHOT_ID,
     CalibrationLockfile,
     CalibrationLockfileError,
     ChoiceQuestion,
@@ -64,6 +65,7 @@ from legion.decisions.types import (
 __all__ = [
     "GEMINI_DECISION_2_CAPABILITIES",
     "GEMINI_DECISION_2_MODEL_ID",
+    "GEMINI_DECISION_2_SNAPSHOT_ID",
     "MAX_CALIBRATION_ECE",
     "MIN_CALIBRATION_SAMPLES",
     "OPENROUTER_DECISIONS_URL",

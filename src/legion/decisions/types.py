@@ -19,6 +19,7 @@ from legion.domain.errors import (
 Modality = Literal["text", "image", "audio", "video", "pdf"]
 
 GEMINI_DECISION_2_MODEL_ID = "google/gemini-decision-2"
+GEMINI_DECISION_2_SNAPSHOT_ID = "google/gemini-decision-2-20261215"
 
 
 class DecisionError(LegionError):
@@ -86,7 +87,7 @@ class DecisionCapabilities:
 
 GEMINI_DECISION_2_CAPABILITIES = DecisionCapabilities(
     provider="openrouter",
-    model_version_id=GEMINI_DECISION_2_MODEL_ID,
+    model_version_id=GEMINI_DECISION_2_SNAPSHOT_ID,
     native_modalities=frozenset({"text", "image", "audio", "video", "pdf"}),
     safe_context_tokens=262_144,
     max_questions_per_request=1_000,

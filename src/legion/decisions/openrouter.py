@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import json
 import math
 import os
@@ -19,6 +20,7 @@ from typing import Any, Protocol
 from legion.decisions.types import (
     GEMINI_DECISION_2_CAPABILITIES,
     GEMINI_DECISION_2_MODEL_ID,
+    GEMINI_DECISION_2_SNAPSHOT_ID,
     ChoiceQuestion,
     ChoiceResult,
     DecisionAuthError,
@@ -36,7 +38,7 @@ from legion.decisions.types import (
     SensitivityError,
     validate_decision_batch,
 )
-from legion.domain.errors import StorageError
+from legion.domain.errors import LegionError, StorageError
 from legion.domain.models import Sensitivity
 from legion.telemetry.logger import MAX_RECORD_BYTES, serialize_bounded_record
 
@@ -78,7 +80,16 @@ class UrllibDecisionTransport:
                 body = resp.read().decode("utf-8", errors="replace")
                 return int(resp.status), body
         except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", errors="replace")
+            try:
+                body = exc.read().decode("utf-8", errors="replace")
+            except TimeoutError as read_exc:
+                raise DecisionTimeoutError(
+                    f"OpenRouter decision error body read timed out after {timeout_sec}s"
+                ) from read_exc
+            except (http.client.HTTPException, OSError) as read_exc:
+                raise DecisionTransportError(
+                    f"OpenRouter decision error body read failed: {read_exc}"
+                ) from read_exc
             return int(exc.code), body
         except TimeoutError as exc:
             raise DecisionTimeoutError(f"OpenRouter decision request timed out after {timeout_sec}s") from exc
@@ -88,6 +99,8 @@ class UrllibDecisionTransport:
                     f"OpenRouter decision request timed out after {timeout_sec}s"
                 ) from exc
             raise DecisionTransportError(f"OpenRouter decision transport failure: {exc.reason}") from exc
+        except (http.client.HTTPException, OSError) as exc:
+            raise DecisionTransportError(f"OpenRouter decision transport failure: {exc}") from exc
 
 
 @dataclass(frozen=True)
@@ -222,6 +235,7 @@ def parse_openrouter_response(
     nouls: Mapping[str, NoulQuestion],
     choices: Mapping[str, ChoiceQuestion],
     scores: Mapping[str, ScoreQuestion],
+    expected_model_version_id: str | None = GEMINI_DECISION_2_SNAPSHOT_ID,
 ) -> DecisionBatchResponse:
     """Strictly parse OpenRouter /api/v1/decisions JSON into a typed DecisionBatchResponse."""
     try:
@@ -233,9 +247,14 @@ def parse_openrouter_response(
         raise DecisionSchemaError("OpenRouter response root must be a JSON object")
 
     model_raw = parsed.get("model")
-    model_version_id = (
-        model_raw.strip() if isinstance(model_raw, str) and model_raw.strip() else GEMINI_DECISION_2_MODEL_ID
-    )
+    if not isinstance(model_raw, str) or not model_raw.strip():
+        raise DecisionSchemaError("OpenRouter response missing non-empty 'model' snapshot identifier")
+    model_version_id = model_raw.strip()
+    if expected_model_version_id is not None and model_version_id != expected_model_version_id:
+        raise DecisionSchemaError(
+            f"OpenRouter response model snapshot mismatch: expected {expected_model_version_id!r}, "
+            f"got {model_version_id!r}"
+        )
 
     answers = parsed.get("answers")
     if not isinstance(answers, dict):
@@ -280,7 +299,29 @@ def parse_openrouter_response(
             if not isinstance(opt_key, str):
                 raise DecisionSchemaError(f"Choice answer {q_id!r} has non-string probability key")
             probs[opt_key] = _parse_unit_float(opt_prob, f"answers.{q_id}.probabilities.{opt_key}")
+        expected_opt_keys = set(choice_q.options.keys())
+        if set(probs.keys()) != expected_opt_keys:
+            raise DecisionSchemaError(
+                f"Choice answer {q_id!r} probabilities keys {sorted(probs.keys())!r} do not match "
+                f"declared options {sorted(expected_opt_keys)!r}"
+            )
+        prob_sum = sum(probs.values())
+        if abs(prob_sum - 1.0) > 1e-2:
+            raise DecisionSchemaError(
+                f"Choice answer {q_id!r} probabilities do not sum to 1.0 (sum={prob_sum:.6f})"
+            )
+        max_prob = max(probs.values())
+        if probs[selected] + 1e-6 < max_prob:
+            raise DecisionSchemaError(
+                f"Choice answer {q_id!r} selected {selected!r} (p={probs[selected]:.6f}) "
+                f"below winning probability {max_prob:.6f}"
+            )
         conf = _parse_unit_float(ans.get("confidence"), f"answers.{q_id}.confidence")
+        if abs(conf - probs[selected]) > 1e-2:
+            raise DecisionSchemaError(
+                f"Choice answer {q_id!r} confidence ({conf:.6f}) contradicts selected probability "
+                f"({probs[selected]:.6f})"
+            )
         choice_results[q_id] = ChoiceResult(choice=selected, probabilities=probs, confidence=conf)
 
     score_results: dict[str, ScoreResult] = {}
@@ -293,14 +334,32 @@ def parse_openrouter_response(
         probs_raw = ans.get("probabilities")
         if not isinstance(probs_raw, dict):
             raise DecisionSchemaError(f"Score answer {q_id!r} missing 'probabilities' object")
+        expected_idx_keys = {str(i) for i in range(len(score_q.levels))}
+        if set(probs_raw.keys()) != expected_idx_keys:
+            raise DecisionSchemaError(
+                f"Score answer {q_id!r} probabilities keys {sorted(probs_raw.keys())!r} do not match "
+                f"expected level indices {sorted(expected_idx_keys)!r}"
+            )
         ordered_probs: list[float] = []
         for idx in range(len(score_q.levels)):
             key = str(idx)
-            if key not in probs_raw:
-                raise DecisionSchemaError(
-                    f"Score answer {q_id!r} missing probability for level index {key!r}"
-                )
             ordered_probs.append(_parse_unit_float(probs_raw[key], f"answers.{q_id}.probabilities.{key}"))
+        score_prob_sum = sum(ordered_probs)
+        if abs(score_prob_sum - 1.0) > 1e-2:
+            raise DecisionSchemaError(
+                f"Score answer {q_id!r} probabilities do not sum to 1.0 (sum={score_prob_sum:.6f})"
+            )
+        max_level_idx = float(len(score_q.levels) - 1)
+        if not (0.0 <= expected_score <= max_level_idx):
+            raise DecisionSchemaError(
+                f"Score answer {q_id!r} expected_score={expected_score!r} outside [0.0, {max_level_idx}]"
+            )
+        computed_expected = sum(idx * p for idx, p in enumerate(ordered_probs))
+        if abs(expected_score - computed_expected) > 1e-2:
+            raise DecisionSchemaError(
+                f"Score answer {q_id!r} score ({expected_score:.6f}) contradicts probability-weighted "
+                f"expectation ({computed_expected:.6f})"
+            )
         score_results[q_id] = ScoreResult(
             expected_score=expected_score,
             probabilities=tuple(ordered_probs),
@@ -446,14 +505,15 @@ class OpenRouterDecisionClient:
                 scores=scores,
             )
         except DecisionError as exc:
-            self._emit_telemetry(
-                route_id=effective_route,
-                model_version_id=GEMINI_DECISION_2_MODEL_ID,
-                input_tokens=0,
-                latency_ms=(time.monotonic() - t0) * 1000.0,
-                outcome="error",
-                error_code=exc.error_code,
-            )
+            with contextlib.suppress(LegionError, OSError):
+                self._emit_telemetry(
+                    route_id=effective_route,
+                    model_version_id=GEMINI_DECISION_2_SNAPSHOT_ID,
+                    input_tokens=0,
+                    latency_ms=(time.monotonic() - t0) * 1000.0,
+                    outcome="error",
+                    error_code=exc.error_code,
+                )
             raise
 
         self._emit_telemetry(
