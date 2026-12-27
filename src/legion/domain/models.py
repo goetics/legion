@@ -363,6 +363,12 @@ class DispatchRecord:
     exit_code: int | None = None
     duration_sec: float | None = None
     cmd_basename: str | None = None
+    input_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    output_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    total_tokens: int | None = None
+    cost_usd: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -386,6 +392,12 @@ class DispatchRecord:
             "exit_code": self.exit_code,
             "duration_sec": round(self.duration_sec, 3) if self.duration_sec is not None else None,
             "cmd_basename": self.cmd_basename,
+            "input_tokens": self.input_tokens,
+            "cached_input_tokens": self.cached_input_tokens,
+            "output_tokens": self.output_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "total_tokens": self.total_tokens,
+            "cost_usd": self.cost_usd,
         }
 
 

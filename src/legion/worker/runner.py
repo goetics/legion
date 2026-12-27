@@ -1,16 +1,19 @@
 """Execute a worker in a guarded worktree or review the source repository."""
 
+import contextlib
+import json
 import math
 import os
 import shutil
 import subprocess
+import threading
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from legion.domain.errors import InvalidInputError
+from legion.domain.errors import InvalidInputError, LegionError
 from legion.exec.runner import ExecRunResult, _reap_process_group
 from legion.worker.adapters import (
     WorkerCommandSpec,
@@ -19,6 +22,7 @@ from legion.worker.adapters import (
     build_worker_command,
     build_worker_prompt,
 )
+from legion.worker.usage import WorkerUsage, parse_worker_output
 from legion.worktree import WorktreeCheckResult, check_worktree, create_worktree_job
 from legion.worktree.guard import _head, _revision
 from legion.worktree.policy import validate_repo_rel_path
@@ -40,6 +44,11 @@ class WorkerRunResult:
     stdout_log: str
     stderr_log: str
     check_result: WorktreeCheckResult | None
+    usage: WorkerUsage | None = None
+    dispatch_id: str | None = None
+    lease_state: str | None = None
+    recorded_event_id: str | None = None
+    recorded_outcome: str | None = None
 
 
 def _execute(
@@ -49,9 +58,15 @@ def _execute(
     stdout_log: Path,
     stderr_log: Path,
     timeout_sec: float | None,
+    *,
+    heartbeat_interval_sec: float | None = None,
+    on_heartbeat: Callable[[], None] | None = None,
 ) -> ExecRunResult:
     start = time.monotonic()
     stdin = spec.stdin_text.encode() if spec.stdin_text is not None else None
+    stop_heartbeat = threading.Event()
+    hb_thread: threading.Thread | None = None
+
     with stdout_log.open("wb") as stdout, stderr_log.open("wb") as stderr:
         try:
             proc = subprocess.Popen(
@@ -66,6 +81,19 @@ def _execute(
             )
         except OSError as exc:
             return ExecRunResult(None, False, None, time.monotonic() - start, spawn_error=str(exc))
+
+        if on_heartbeat is not None and heartbeat_interval_sec is not None and heartbeat_interval_sec > 0:
+            hb_cb = on_heartbeat
+            hb_iv = heartbeat_interval_sec
+
+            def _heartbeat_loop() -> None:
+                while not stop_heartbeat.wait(hb_iv):
+                    with contextlib.suppress(LegionError, OSError):
+                        hb_cb()
+
+            hb_thread = threading.Thread(target=_heartbeat_loop, name="legion-worker-hb", daemon=True)
+            hb_thread.start()
+
         timed_out = False
         with proc:
             try:
@@ -74,6 +102,9 @@ def _execute(
                 timed_out = True
                 _reap_process_group(proc, grace_sec=1.0)
             finally:
+                stop_heartbeat.set()
+                if hb_thread is not None:
+                    hb_thread.join(timeout=1.0)
                 _reap_process_group(proc, grace_sec=1.0)
     return ExecRunResult(proc.returncode, timed_out, None, time.monotonic() - start)
 
@@ -97,6 +128,8 @@ def run_worker(
     strict_ignored: bool = False,
     strict_suppressions: bool = False,
     job_id: str | None = None,
+    heartbeat_interval_sec: float | None = None,
+    on_heartbeat: Callable[[], None] | None = None,
 ) -> WorkerRunResult:
     markers = ("LEGION_WORKER_ACTIVE", "GEMINI_CODEX_WORKER", "LEGION_AGY_WORKER")
     if any(os.environ.get(key) == "1" for key in markers):
@@ -163,9 +196,28 @@ def run_worker(
     logs.mkdir(mode=0o700)
     stdout_log = logs / "stdout.log"
     stderr_log = logs / "stderr.log"
-    execution = _execute(spec, executable, cwd, stdout_log, stderr_log, timeout_sec)
+    execution = _execute(
+        spec,
+        executable,
+        cwd,
+        stdout_log,
+        stderr_log,
+        timeout_sec,
+        heartbeat_interval_sec=heartbeat_interval_sec,
+        on_heartbeat=on_heartbeat,
+    )
+    stdout_text = stdout_log.read_text(encoding="utf-8", errors="replace") if stdout_log.exists() else ""
+    parsed = parse_worker_output(provider, stdout_text)
+    if parsed.usage is not None:
+        (job_dir / "usage.json").write_text(
+            json.dumps(parsed.usage.to_dict(), indent=2) + "\n",
+            encoding="utf-8",
+        )
     if provider != "codex" and (not spec.report_path.exists() or not spec.report_path.stat().st_size):
-        shutil.copyfile(stdout_log, spec.report_path)
+        if parsed.report_text is not None:
+            spec.report_path.write_text(parsed.report_text, encoding="utf-8")
+        else:
+            shutil.copyfile(stdout_log, spec.report_path)
     check_result = None
     if mode == "implement":
         if execution.spawn_error is not None:
@@ -192,4 +244,5 @@ def run_worker(
         stdout_log=str(stdout_log),
         stderr_log=str(stderr_log),
         check_result=check_result,
+        usage=parsed.usage,
     )

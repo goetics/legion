@@ -325,6 +325,18 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--provider", choices=["prime", "codex", "agy"], required=True)
     run.add_argument("--mode", choices=["implement", "review"], required=True)
     run.add_argument("--repo", type=Path, required=True)
+    run.add_argument("--dispatch-id", default=None, help="Dispatch ID returned by `legion route`")
+    run.add_argument(
+        "--lease-id",
+        default=None,
+        help="Lease ID returned by `legion route` (alias for --dispatch-id on metered providers)",
+    )
+    run.add_argument(
+        "--on-zero",
+        choices=["defer", "accept"],
+        default="defer",
+        help="With --dispatch-id/--lease-id on exit 0: 'defer' (default) or 'accept'",
+    )
     run.add_argument("--owned", action="append", default=[])
     run.add_argument("--locked-test", action="append", default=[])
     run.add_argument("--model")
@@ -577,7 +589,13 @@ def _run_record(service: LegionService, args: argparse.Namespace, clock: SystemC
         lease_id = args.lease_id
         role = args.role
         effort = args.effort
+        input_tokens = args.input_tokens
+        cached_input_tokens = args.cached_input_tokens
+        output_tokens = args.output_tokens
+        reasoning_tokens = args.reasoning_tokens
+        total_tokens = args.total_tokens
         duration_sec = args.duration_sec
+        cost_usd = args.cost_usd
 
         if args.dispatch_id is not None:
             disp = service.get_dispatch(dispatch_id=args.dispatch_id)
@@ -607,8 +625,20 @@ def _run_record(service: LegionService, args: argparse.Namespace, clock: SystemC
             lease_id = disp.lease_id
             role = role if role is not None else disp.role
             effort = effort if effort is not None else disp.effort
+            if input_tokens is None and disp.input_tokens is not None:
+                input_tokens = disp.input_tokens
+            if cached_input_tokens is None and disp.cached_input_tokens is not None:
+                cached_input_tokens = disp.cached_input_tokens
+            if output_tokens is None and disp.output_tokens is not None:
+                output_tokens = disp.output_tokens
+            if reasoning_tokens is None and disp.reasoning_tokens is not None:
+                reasoning_tokens = disp.reasoning_tokens
+            if total_tokens is None and disp.total_tokens is not None:
+                total_tokens = disp.total_tokens
             if duration_sec is None and disp.duration_sec is not None:
                 duration_sec = disp.duration_sec
+            if cost_usd is None and disp.cost_usd is not None:
+                cost_usd = disp.cost_usd
 
         missing = [
             flag
@@ -629,13 +659,13 @@ def _run_record(service: LegionService, args: argparse.Namespace, clock: SystemC
         has_metrics = any(
             x is not None
             for x in (
-                args.input_tokens,
-                args.cached_input_tokens,
-                args.output_tokens,
-                args.reasoning_tokens,
-                args.total_tokens,
+                input_tokens,
+                cached_input_tokens,
+                output_tokens,
+                reasoning_tokens,
+                total_tokens,
                 duration_sec,
-                args.cost_usd,
+                cost_usd,
             )
         )
         m_status = (
@@ -658,13 +688,13 @@ def _run_record(service: LegionService, args: argparse.Namespace, clock: SystemC
             role=role,
             effort=effort,
             measurement_status=m_status,
-            input_tokens=args.input_tokens,
-            cached_input_tokens=args.cached_input_tokens,
-            output_tokens=args.output_tokens,
-            reasoning_tokens=args.reasoning_tokens,
-            total_tokens=args.total_tokens,
+            input_tokens=input_tokens,
+            cached_input_tokens=cached_input_tokens,
+            output_tokens=output_tokens,
+            reasoning_tokens=reasoning_tokens,
+            total_tokens=total_tokens,
             duration_sec=duration_sec,
-            cost_usd=args.cost_usd,
+            cost_usd=cost_usd,
             notes=args.notes,
         )
         result = service.record_attempt(attempt_event)
@@ -787,7 +817,7 @@ def _render_job(payload: dict[str, Any], *, as_json: bool) -> None:
             print(f"{key} {value}")
 
 
-def _run_worker(args: argparse.Namespace) -> int:
+def _run_worker(args: argparse.Namespace, clock: SystemClock) -> int:
     try:
         if args.task_file is not None:
             task = args.task_file.read_text(encoding="utf-8")
@@ -798,22 +828,45 @@ def _run_worker(args: argparse.Namespace) -> int:
     except (OSError, UnicodeError) as exc:
         raise InvalidInputError(f"Cannot read worker task: {exc}") from exc
 
-    result = run_worker(
-        repo_root=args.repo,
-        state_dir=resolve_state_dir(args.state_dir),
-        provider=args.provider,
-        mode=args.mode,
-        task=task,
-        owned_paths=args.owned,
-        locked_test_paths=args.locked_test,
-        model=args.model,
-        effort=args.effort,
-        gate_cmd=args.gate,
-        max_turns=args.max_turns,
-        timeout_sec=args.timeout_sec,
-        strict_ignored=args.strict_ignored,
-        strict_suppressions=args.strict_suppressions,
-    )
+    state_dir = resolve_state_dir(args.state_dir)
+    if args.dispatch_id is not None or args.lease_id is not None:
+        config = load_config(args.config)
+        service = LegionService(config=config, state_dir=state_dir, clock=clock)
+        result = service.run_worker_dispatch(
+            repo_root=args.repo,
+            provider=args.provider,
+            mode=args.mode,
+            task=task,
+            dispatch_id=args.dispatch_id,
+            lease_id=args.lease_id,
+            owned_paths=args.owned,
+            locked_test_paths=args.locked_test,
+            model=args.model,
+            effort=args.effort,
+            gate_cmd=args.gate,
+            max_turns=args.max_turns,
+            timeout_sec=args.timeout_sec,
+            strict_ignored=args.strict_ignored,
+            strict_suppressions=args.strict_suppressions,
+            on_zero=args.on_zero,
+        )
+    else:
+        result = run_worker(
+            repo_root=args.repo,
+            state_dir=state_dir,
+            provider=args.provider,
+            mode=args.mode,
+            task=task,
+            owned_paths=args.owned,
+            locked_test_paths=args.locked_test,
+            model=args.model,
+            effort=args.effort,
+            gate_cmd=args.gate,
+            max_turns=args.max_turns,
+            timeout_sec=args.timeout_sec,
+            strict_ignored=args.strict_ignored,
+            strict_suppressions=args.strict_suppressions,
+        )
     _render_job(asdict(result), as_json=args.as_json)
     if result.exit_code != 0 or result.timed_out or result.spawn_error is not None:
         return EXIT_EXEC_FAILED
@@ -904,7 +957,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "worktree":
             return _run_worktree(args)
         if args.command == "worker":
-            return _run_worker(args)
+            return _run_worker(args, clock)
         config = load_config(args.config)
         state_dir = resolve_state_dir(args.state_dir)
         service = LegionService(config=config, state_dir=state_dir, clock=clock)

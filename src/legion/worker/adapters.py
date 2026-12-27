@@ -67,7 +67,14 @@ def build_worker_command(
     if provider == "prime":
         if mode != "implement":
             raise InvalidInputError("prime worker only supports implement mode")
-        argv = ["prime-agent", "--autonomous", "--autonomous-max-turns", str(max_turns)]
+        argv = [
+            "prime-agent",
+            "--mode",
+            "json",
+            "--autonomous",
+            "--autonomous-max-turns",
+            str(max_turns),
+        ]
         if gate_cmd:
             argv.extend(["--autonomous-gate", gate_cmd])
         argv.append(prompt)
@@ -78,7 +85,7 @@ def build_worker_command(
         if model:
             argv.extend(["--model", model])
         if effort:
-            argv.extend(["-c", f'model_reasoning_effort="{effort}"'])
+            argv.extend(["--effort", effort])
         argv.append("-")
         env["GEMINI_CODEX_WORKER"] = "1"
         stdin_text = prompt
@@ -86,7 +93,6 @@ def build_worker_command(
         agy_mode = "accept-edits" if mode == "implement" else "plan"
         argv = [
             "agy",
-            "--print",
             "--output-format",
             "json",
             "--disable-slash-commands",
@@ -100,7 +106,7 @@ def build_worker_command(
             argv.extend(["--effort", effort])
         if timeout_sec is not None and timeout_sec > 0:
             argv.extend(["--print-timeout", f"{max(1, math.ceil(timeout_sec))}s"])
-        argv.append(prompt)
+        argv.append(f"--print={prompt}")
         env["LEGION_AGY_WORKER"] = "1"
     else:
         raise InvalidInputError(f"Unsupported worker provider: {provider}")

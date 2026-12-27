@@ -117,6 +117,12 @@ CREATE TABLE IF NOT EXISTS dispatches (
     duration_sec REAL,
     cmd_basename TEXT,
     request_fingerprint TEXT NOT NULL DEFAULT '',
+    input_tokens INTEGER,
+    cached_input_tokens INTEGER,
+    output_tokens INTEGER,
+    reasoning_tokens INTEGER,
+    total_tokens INTEGER,
+    cost_usd REAL,
     UNIQUE(campaign_id, task_id, attempt_id)
 );
 
@@ -219,6 +225,17 @@ class CoordStore:
                 cols = {r["name"] for r in conn.execute("PRAGMA table_info(leases)").fetchall()}
                 if "request_fingerprint" not in cols:
                     conn.execute("ALTER TABLE leases ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT ''")
+                disp_cols = {r["name"] for r in conn.execute("PRAGMA table_info(dispatches)").fetchall()}
+                for col_name, col_type in (
+                    ("input_tokens", "INTEGER"),
+                    ("cached_input_tokens", "INTEGER"),
+                    ("output_tokens", "INTEGER"),
+                    ("reasoning_tokens", "INTEGER"),
+                    ("total_tokens", "INTEGER"),
+                    ("cost_usd", "REAL"),
+                ):
+                    if col_name not in disp_cols:
+                        conn.execute(f"ALTER TABLE dispatches ADD COLUMN {col_name} {col_type}")
         except (OSError, sqlite3.Error) as exc:
             raise StorageError(f"Failed initializing coordination database {db_path}: {exc}") from exc
 
@@ -814,6 +831,14 @@ class CoordStore:
             exit_code=int(row["exit_code"]) if row["exit_code"] is not None else None,
             duration_sec=float(row["duration_sec"]) if row["duration_sec"] is not None else None,
             cmd_basename=str(row["cmd_basename"]) if row["cmd_basename"] is not None else None,
+            input_tokens=int(row["input_tokens"]) if row["input_tokens"] is not None else None,
+            cached_input_tokens=(
+                int(row["cached_input_tokens"]) if row["cached_input_tokens"] is not None else None
+            ),
+            output_tokens=int(row["output_tokens"]) if row["output_tokens"] is not None else None,
+            reasoning_tokens=int(row["reasoning_tokens"]) if row["reasoning_tokens"] is not None else None,
+            total_tokens=int(row["total_tokens"]) if row["total_tokens"] is not None else None,
+            cost_usd=float(row["cost_usd"]) if row["cost_usd"] is not None else None,
         )
 
     def admit_non_metered_dispatch(
@@ -986,12 +1011,20 @@ class CoordStore:
         exit_code: int | None,
         duration_sec: float,
         finished_at_utc: datetime,
+        input_tokens: int | None = None,
+        cached_input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        reasoning_tokens: int | None = None,
+        total_tokens: int | None = None,
+        cost_usd: float | None = None,
     ) -> DispatchRecord:
         with self._write_tx() as conn:
             conn.execute(
                 """
                 UPDATE dispatches
-                SET state = ?, exit_code = ?, duration_sec = ?, finished_at_utc = ?
+                SET state = ?, exit_code = ?, duration_sec = ?, finished_at_utc = ?,
+                    input_tokens = ?, cached_input_tokens = ?, output_tokens = ?,
+                    reasoning_tokens = ?, total_tokens = ?, cost_usd = ?
                 WHERE dispatch_id = ?
                 """,
                 (
@@ -999,6 +1032,12 @@ class CoordStore:
                     exit_code,
                     round(duration_sec, 3),
                     format_utc(finished_at_utc),
+                    input_tokens,
+                    cached_input_tokens,
+                    output_tokens,
+                    reasoning_tokens,
+                    total_tokens,
+                    cost_usd,
                     dispatch_id,
                 ),
             )

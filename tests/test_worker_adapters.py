@@ -56,6 +56,8 @@ def test_prime_command(tmp_path: Path) -> None:
     )
     assert spec.argv == (
         "prime-agent",
+        "--mode",
+        "json",
         "--autonomous",
         "--autonomous-max-turns",
         "3",
@@ -93,8 +95,8 @@ def test_codex_and_agy_commands(tmp_path: Path, mode: str, sandbox: str, agy_mod
         str(report),
         "--model",
         "model",
-        "-c",
-        'model_reasoning_effort="high"',
+        "--effort",
+        "high",
         "-",
     )
     assert codex.env == {"GEMINI_CODEX_WORKER": "1", "LEGION_WORKER_ACTIVE": "1"}
@@ -104,7 +106,6 @@ def test_codex_and_agy_commands(tmp_path: Path, mode: str, sandbox: str, agy_mod
     )
     assert agy.argv == (
         "agy",
-        "--print",
         "--output-format",
         "json",
         "--disable-slash-commands",
@@ -117,7 +118,7 @@ def test_codex_and_agy_commands(tmp_path: Path, mode: str, sandbox: str, agy_mod
         "high",
         "--print-timeout",
         "10s",
-        "task",
+        "--print=task",
     )
     assert agy.env == {"LEGION_AGY_WORKER": "1", "LEGION_WORKER_ACTIVE": "1"}
     assert agy.stdin_text is None
@@ -198,12 +199,13 @@ if args[-1] == "-":
     assert os.environ["GEMINI_CODEX_WORKER"] == "1"
     prompt = sys.stdin.read()
     Path(args[args.index("-o") + 1]).write_text("codex report")
+elif args[-1].startswith("--print="):
+    assert os.environ["LEGION_AGY_WORKER"] == "1"
+    prompt = args[-1].removeprefix("--print=")
 else:
+    assert os.environ["RLM_MAX_DEPTH"] == "0"
+    assert "--mode" in args and args[args.index("--mode") + 1] == "json"
     prompt = args[-1]
-    if "--mode" in args:
-        assert os.environ["LEGION_AGY_WORKER"] == "1"
-    else:
-        assert os.environ["RLM_MAX_DEPTH"] == "0"
 assert "owned.py" in prompt and "locked.py" in prompt and prompt.endswith("Update value")
 Path("owned.py").write_text("value = 2\\n")
 print("worker output")
@@ -261,7 +263,9 @@ def test_review(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
         """
 assert "--sandbox" in sys.argv
 assert sys.argv[sys.argv.index("--mode") + 1] == "plan"
-assert "read-only" in sys.argv[-1] and sys.argv[-1].endswith("Review this")
+assert sys.argv[-1].startswith("--print=")
+prompt = sys.argv[-1].removeprefix("--print=")
+assert "read-only" in prompt and prompt.endswith("Review this")
 print("findings")
 """,
     )
@@ -344,3 +348,242 @@ def test_subsecond_agy_timeout(tmp_path: Path) -> None:
         timeout_sec=0.5,
     )
     assert spec.argv[spec.argv.index("--print-timeout") + 1] == "1s"
+
+
+def test_parse_worker_output_schemas() -> None:
+    from legion.worker import parse_worker_output
+
+    codex_ndjson = (
+        '{"type":"thread.started","thread_id":"t1"}\n'
+        '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":40,'
+        '"output_tokens":10,"reasoning_output_tokens":3}}\n'
+        '{"type":"turn.completed","usage":{"input_tokens":200,"cached_input_tokens":100,'
+        '"output_tokens":20,"reasoning_output_tokens":7}}\n'
+    )
+    codex_parsed = parse_worker_output("codex", codex_ndjson)
+    assert codex_parsed.usage is not None
+    assert codex_parsed.usage.input_tokens == 300
+    assert codex_parsed.usage.cached_input_tokens == 140
+    assert codex_parsed.usage.output_tokens == 30
+    assert codex_parsed.usage.reasoning_tokens == 10
+    assert codex_parsed.usage.total_tokens == 330
+    assert codex_parsed.report_text is None
+
+    agy_json = json.dumps(
+        {
+            "conversation_id": "c1",
+            "status": "SUCCESS",
+            "response": "Clean review\n",
+            "usage": {
+                "input_tokens": 15763,
+                "output_tokens": 18,
+                "thinking_tokens": 16,
+                "cache_read_tokens": 500,
+                "total_tokens": 15781,
+            },
+        }
+    )
+    agy_parsed = parse_worker_output("agy", agy_json)
+    assert agy_parsed.usage is not None
+    assert agy_parsed.usage.input_tokens == 15763
+    assert agy_parsed.usage.cached_input_tokens == 500
+    assert agy_parsed.usage.output_tokens == 18
+    assert agy_parsed.usage.reasoning_tokens == 16
+    assert agy_parsed.usage.total_tokens == 15781
+    assert agy_parsed.report_text == "Clean review\n"
+
+    prime_ndjson = "\n".join(
+        [
+            '{"type":"session","version":3}',
+            json.dumps(
+                {
+                    "type": "turn_end",
+                    "message": {
+                        "role": "assistant",
+                        "responseId": "r1",
+                        "content": [{"type": "text", "text": "Step 1"}],
+                        "usage": {
+                            "input": 1000,
+                            "output": 50,
+                            "cacheRead": 200,
+                            "totalTokens": 1050,
+                            "cost": {"total": 0.0},
+                        },
+                    },
+                }
+            ),
+            # Duplicate responseId should not be double-counted
+            json.dumps(
+                {
+                    "type": "turn_end",
+                    "message": {
+                        "role": "assistant",
+                        "responseId": "r1",
+                        "content": [{"type": "text", "text": "Step 1"}],
+                        "usage": {
+                            "input": 1000,
+                            "output": 50,
+                            "cacheRead": 200,
+                            "totalTokens": 1050,
+                            "cost": {"total": 0.0},
+                        },
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "type": "turn_end",
+                    "message": {
+                        "role": "assistant",
+                        "responseId": "r2",
+                        "content": [{"type": "text", "text": "Final summary"}],
+                        "usage": {
+                            "input": 1200,
+                            "output": 70,
+                            "cacheRead": 300,
+                            "totalTokens": 1270,
+                            "cost": {"total": 0.002},
+                        },
+                    },
+                }
+            ),
+        ]
+    )
+    prime_parsed = parse_worker_output("prime", prime_ndjson)
+    assert prime_parsed.usage is not None
+    assert prime_parsed.usage.input_tokens == 2200
+    assert prime_parsed.usage.cached_input_tokens == 500
+    assert prime_parsed.usage.output_tokens == 120
+    assert prime_parsed.usage.reasoning_tokens is None
+    assert prime_parsed.usage.total_tokens == 2320
+    assert prime_parsed.usage.cost_usd == 0.002
+    assert prime_parsed.report_text == "Final summary"
+
+    assert parse_worker_output("agy", "plain text").usage is None
+    assert parse_worker_output("codex", "not json").usage is None
+    assert parse_worker_output("prime", "not json").usage is None
+
+
+def test_worker_run_with_dispatch_records_tokens(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    state = repo.parent / "state"
+    # Route a nonsensitive implementation task -> PRIME dispatch
+    rc = main(
+        [
+            "route",
+            "--state-dir",
+            str(state),
+            "--campaign-id",
+            "camp-tok",
+            "--task-id",
+            "slice-1",
+            "--attempt-id",
+            "att-1",
+            "--kind",
+            "IMPLEMENTATION",
+            "--sensitivity",
+            "nonsensitive",
+            "--json",
+        ]
+    )
+    assert rc == EXIT_OK
+    route_out = json.loads(capsys.readouterr().out)
+    dispatch_id = route_out["dispatch_id"]
+    assert route_out["selected"]["provider"] == "prime"
+
+    _fake(
+        repo,
+        "prime-agent",
+        """
+import json
+Path("owned.py").write_text("value = 99\\n")
+print(json.dumps({
+    "type": "turn_end",
+    "message": {
+        "role": "assistant",
+        "responseId": "resp-1",
+        "content": [{"type": "text", "text": "Implemented value=99"}],
+        "usage": {
+            "input": 4000,
+            "output": 120,
+            "cacheRead": 500,
+            "totalTokens": 4120,
+            "cost": {"total": 0.0}
+        }
+    }
+}))
+""",
+    )
+    rc_run = main([*_cli(repo, "prime"), "--dispatch-id", dispatch_id])
+    assert rc_run == EXIT_OK
+    run_out = json.loads(capsys.readouterr().out)
+    assert run_out["dispatch_id"] == dispatch_id
+    assert run_out["usage"] == {
+        "input_tokens": 4000,
+        "cached_input_tokens": 500,
+        "output_tokens": 120,
+        "reasoning_tokens": None,
+        "total_tokens": 4120,
+        "cost_usd": 0.0,
+    }
+    assert Path(run_out["report_path"]).read_text() == "Implemented value=99"
+    assert (Path(run_out["job_dir"]) / "usage.json").exists()
+
+    # Now call `legion record --event attempt --dispatch-id <id>` and verify tokens auto-fill!
+    rc_rec = main(
+        [
+            "record",
+            "--state-dir",
+            str(state),
+            "--event",
+            "attempt",
+            "--dispatch-id",
+            dispatch_id,
+            "--outcome",
+            "ACCEPTED",
+            "--json",
+        ]
+    )
+    assert rc_rec == EXIT_OK
+    capsys.readouterr()
+
+    attempts = [
+        json.loads(line)
+        for line in (state / "telemetry" / "attempts.jsonl").read_text().splitlines()
+        if line.strip()
+    ]
+    assert len(attempts) == 1
+    assert attempts[0]["input_tokens"] == 4000
+    assert attempts[0]["cached_input_tokens"] == 500
+    assert attempts[0]["output_tokens"] == 120
+    assert attempts[0]["total_tokens"] == 4120
+    assert attempts[0]["cost_usd"] == 0.0
+    assert attempts[0]["outcome"] == "ACCEPTED"
+
+
+def test_worker_run_dispatch_provider_mismatch(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    state = repo.parent / "state"
+    assert (
+        main(
+            [
+                "route",
+                "--state-dir",
+                str(state),
+                "--campaign-id",
+                "camp-mis",
+                "--task-id",
+                "slice-1",
+                "--attempt-id",
+                "att-1",
+                "--kind",
+                "IMPLEMENTATION",
+                "--sensitivity",
+                "nonsensitive",
+                "--json",
+            ]
+        )
+        == EXIT_OK
+    )
+    dispatch_id = json.loads(capsys.readouterr().out)["dispatch_id"]
+    _fake(repo, "codex", "print('ok')\n")
+    rc = main([*_cli(repo, "codex"), "--dispatch-id", dispatch_id])
+    assert rc == EXIT_INVALID_INPUT
