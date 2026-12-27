@@ -16,6 +16,7 @@ from legion.domain.errors import (
     EXIT_OK,
     EXIT_POLICY_VIOLATION,
     InvalidInputError,
+    WorktreePolicyError,
 )
 from legion.worker import build_worker_command, build_worker_prompt, run_worker
 from legion.worktree import extract_patch
@@ -115,7 +116,7 @@ def test_codex_and_agy_commands(tmp_path: Path, mode: str, sandbox: str, agy_mod
         "--effort",
         "high",
         "--print-timeout",
-        "9s",
+        "10s",
         "task",
     )
     assert agy.env == {"LEGION_AGY_WORKER": "1", "LEGION_WORKER_ACTIVE": "1"}
@@ -247,6 +248,10 @@ def test_exec_failure(
     result = json.loads(capsys.readouterr().out)
     assert result["exit_code"] == exit_code
     assert bool(result["spawn_error"]) == (exit_code is None)
+    assert not result["check_result"]["ok"]
+    assert any(v["code"] == "WORKER_NONZERO_EXIT" for v in result["check_result"]["violations"])
+    with pytest.raises(WorktreePolicyError):
+        extract_patch(Path(result["job_dir"]))
 
 
 def test_review(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -328,3 +333,14 @@ def test_invalid_inputs(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     assert not state.exists()
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     assert main(_cli(repo, "agy", "review")) == EXIT_INVALID_INPUT
+
+
+def test_subsecond_agy_timeout(tmp_path: Path) -> None:
+    spec = build_worker_command(
+        "agy",
+        mode="review",
+        prompt="Review",
+        report_path=tmp_path / "r.txt",
+        timeout_sec=0.5,
+    )
+    assert spec.argv[spec.argv.index("--print-timeout") + 1] == "1s"

@@ -1,5 +1,6 @@
 """Build provider commands without launching a worker."""
 
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -98,7 +99,7 @@ def build_worker_command(
         if effort:
             argv.extend(["--effort", effort])
         if timeout_sec is not None and timeout_sec > 0:
-            argv.extend(["--print-timeout", f"{int(timeout_sec)}s"])
+            argv.extend(["--print-timeout", f"{max(1, math.ceil(timeout_sec))}s"])
         argv.append(prompt)
         env["LEGION_AGY_WORKER"] = "1"
     else:

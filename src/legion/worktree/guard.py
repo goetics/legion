@@ -285,7 +285,7 @@ def _check(
         tracked = set(_fields(_git(wt, "ls-files", "-z", "--", *touched, index=index)))
         paths = [path for path in touched if os.fsencode(path) in tracked or os.path.lexists(wt / path)]
         if paths:
-            _git(wt, "add", "-A", "--", *paths, index=index)
+            _git(wt, "add", "-A", "-f", "--", *paths, index=index)
         diff = _git(
             wt,
             "diff",
@@ -307,6 +307,18 @@ def _check(
     return WorktreeCheckResult(not violations, base, worker_head, touched, tuple(violations), tuple(warnings))
 
 
+def _recorded_exit_code(job_dir: Path, explicit: int | None) -> int | None:
+    if explicit is not None:
+        return explicit
+    exit_file = job_dir.resolve() / "meta" / "exit"
+    if not exit_file.exists():
+        return None
+    try:
+        return int(exit_file.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError) as exc:
+        raise InvalidInputError(f"Invalid recorded worker exit code: {exit_file}") from exc
+
+
 def check_worktree(
     job_dir: Path,
     *,
@@ -315,11 +327,12 @@ def check_worktree(
     allow_suppression_delta: bool = False,
 ) -> WorktreeCheckResult:
     policy = _load_job(job_dir)
+    effective_exit = _recorded_exit_code(job_dir, worker_exit_code)
     with TemporaryDirectory() as temp:
         return _check(
             policy,
             Path(temp) / "index",
-            worker_exit_code,
+            effective_exit,
             allow_skip_delta=allow_skip_delta,
             allow_suppression_delta=allow_suppression_delta,
         )
@@ -341,6 +354,7 @@ def extract_patch(
     allow_suppression_delta: bool = False,
 ) -> WorktreePatchResult:
     policy = _load_job(job_dir)
+    effective_exit = _recorded_exit_code(job_dir, worker_exit_code)
     root = Path(policy.repo_root)
     with TemporaryDirectory() as temp:
         # Export the same index snapshot that passed the added-line checks.
@@ -348,7 +362,7 @@ def extract_patch(
         result = _check(
             policy,
             index,
-            worker_exit_code,
+            effective_exit,
             allow_skip_delta=allow_skip_delta,
             allow_suppression_delta=allow_suppression_delta,
         )

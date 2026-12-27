@@ -74,8 +74,7 @@ def _execute(
                 timed_out = True
                 _reap_process_group(proc, grace_sec=1.0)
             finally:
-                if proc.poll() is None:
-                    _reap_process_group(proc, grace_sec=1.0)
+                _reap_process_group(proc, grace_sec=1.0)
     return ExecRunResult(proc.returncode, timed_out, None, time.monotonic() - start)
 
 
@@ -169,9 +168,15 @@ def run_worker(
         shutil.copyfile(stdout_log, spec.report_path)
     check_result = None
     if mode == "implement":
-        if execution.exit_code is not None:
-            (job_dir / "meta" / "exit").write_text(f"{execution.exit_code}\n", encoding="utf-8")
-        check_result = check_worktree(job_dir, worker_exit_code=execution.exit_code)
+        if execution.spawn_error is not None:
+            effective_exit: int | None = 127
+        elif execution.timed_out and execution.exit_code in (None, 0):
+            effective_exit = 124
+        else:
+            effective_exit = execution.exit_code
+        if effective_exit is not None:
+            (job_dir / "meta" / "exit").write_text(f"{effective_exit}\n", encoding="utf-8")
+        check_result = check_worktree(job_dir, worker_exit_code=effective_exit)
     return WorkerRunResult(
         job_id=job_id,
         job_dir=str(job_dir),
