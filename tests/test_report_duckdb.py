@@ -435,3 +435,105 @@ def test_report_m3_review_regressions(tmp_path: Path, capsys: pytest.CaptureFixt
         assert json.loads(capsys.readouterr().out)["by_slice"] == []
     finally:
         ro_dir.chmod(0o755)
+
+
+def test_report_token_burn_share_and_cache_rollups(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    logger = TelemetryLogger(tmp_path / "telemetry")
+    t0 = datetime(2026, 12, 20, 10, 0, 0, tzinfo=UTC)
+
+    # Slice A (google IMPLEMENTATION): 1 failed attempt + 1 accepted attempt = 10,000 total tokens,
+    # 4,000 cached / 8,000 input -> 50% cache hit rate, 10,000 tokens/accepted task, 80% burn share.
+    for ev in (
+        AttemptEvent(
+            event_id="tok-1",
+            recorded_at_utc=t0,
+            campaign_id="camp-burn",
+            task_id="slice-1",
+            attempt_id="a1",
+            provider=Provider.GOOGLE,
+            model="google/gemini-4-neon",
+            kind=TaskKind.IMPLEMENTATION,
+            outcome=Outcome.TEST_FAILURE,
+            measurement_status=MeasurementStatus.MEASURED,
+            input_tokens=4000,
+            cached_input_tokens=1000,
+            output_tokens=1000,
+            reasoning_tokens=300,
+            total_tokens=5000,
+            duration_sec=20.0,
+            cost_usd=0.0,
+        ),
+        AttemptEvent(
+            event_id="tok-2",
+            recorded_at_utc=t0 + timedelta(minutes=2),
+            campaign_id="camp-burn",
+            task_id="slice-1",
+            attempt_id="a2",
+            provider=Provider.GOOGLE,
+            model="google/gemini-4-neon",
+            kind=TaskKind.IMPLEMENTATION,
+            outcome=Outcome.ACCEPTED,
+            measurement_status=MeasurementStatus.MEASURED,
+            input_tokens=4000,
+            cached_input_tokens=3000,
+            output_tokens=1000,
+            reasoning_tokens=200,
+            total_tokens=5000,
+            duration_sec=10.0,
+            cost_usd=0.0,
+        ),
+        # Slice B (openai CODE_REVIEW): 1 accepted attempt = 2,500 total tokens (20% burn share).
+        AttemptEvent(
+            event_id="tok-3",
+            recorded_at_utc=t0 + timedelta(minutes=5),
+            campaign_id="camp-burn",
+            task_id="slice-1-rev",
+            attempt_id="a1",
+            provider=Provider.OPENAI,
+            model="openai/gpt-6.2-sol",
+            kind=TaskKind.CODE_REVIEW,
+            outcome=Outcome.ACCEPTED,
+            measurement_status=MeasurementStatus.MEASURED,
+            input_tokens=2000,
+            cached_input_tokens=1500,
+            output_tokens=500,
+            reasoning_tokens=100,
+            total_tokens=2500,
+            duration_sec=12.0,
+            cost_usd=0.015,
+        ),
+    ):
+        logger.append_attempt(ev)
+
+    assert main(["--state-dir", str(tmp_path), "--json", "report"]) == EXIT_OK
+    out = json.loads(capsys.readouterr().out)
+    assert out["total_tokens"] == 12500
+    assert out["total_cost_usd"] == 0.015
+
+    slices = {(s["provider"], s["kind"]): s for s in out["by_slice"]}
+    g = slices[("google", "IMPLEMENTATION")]
+    assert g["measured_attempts"] == 2
+    assert g["input_tokens"] == 8000
+    assert g["cached_input_tokens"] == 4000
+    assert g["output_tokens"] == 2000
+    assert g["reasoning_tokens"] == 500
+    assert g["total_tokens"] == 10000
+    assert g["tokens_per_accepted_task"] == 10000.0
+    assert g["cache_hit_rate"] == 0.5
+    assert g["share_of_total_tokens"] == 0.8
+    assert g["avg_duration_sec"] == 15.0
+
+    o = slices[("openai", "CODE_REVIEW")]
+    assert o["total_tokens"] == 2500
+    assert o["tokens_per_accepted_task"] == 2500.0
+    assert o["cache_hit_rate"] == 0.75
+    assert o["share_of_total_tokens"] == 0.2
+    assert o["total_cost_usd"] == 0.015
+
+    assert main(["--state-dir", str(tmp_path), "report"]) == EXIT_OK
+    txt = capsys.readouterr().out
+    assert "tokens=12,500" in txt
+    assert "share=80.0%" in txt
+    assert "cache=50.0%" in txt

@@ -448,8 +448,10 @@ def _run_route(service: LegionService, args: argparse.Namespace, default_ttl: in
 
 
 def _render_report_text(report: ReportResult) -> None:
+    cost_hdr = f", cost=${report.total_cost_usd:.4f}" if report.total_cost_usd is not None else ""
     print(
-        f"Legion Telemetry Report (provider={report.provider_filter}, corrupt_records={report.corrupt_records})"
+        f"Legion Telemetry Report (provider={report.provider_filter}, "
+        f"tokens={report.total_tokens:,}{cost_hdr}, corrupt_records={report.corrupt_records})"
     )
     print("  By (provider, model, kind):")
     if not report.by_slice:
@@ -460,11 +462,16 @@ def _render_report_text(report: ReportResult) -> None:
             if s.first_pass_acceptance_rate is not None
             else "n/a"
         )
+        tok_str = f"{s.total_tokens:,}" if s.total_tokens > 0 else "n/a"
+        share_str = f"{s.share_of_total_tokens * 100:.1f}%" if s.share_of_total_tokens is not None else "n/a"
+        tpa_str = f"{s.tokens_per_accepted_task:,.0f}" if s.tokens_per_accepted_task is not None else "n/a"
+        cache_str = f"{s.cache_hit_rate * 100:.1f}%" if s.cache_hit_rate is not None else "n/a"
         print(
             f"    {s.provider:<7} {s.model:<24} {s.kind:<19} "
             f"tasks={s.total_tasks} acc={s.accepted_tasks} "
             f"first_pass={fp_str} "
-            f"avg_corr={s.avg_correction_cycles:.2f} avg_stall={s.avg_stall_retries:.2f}"
+            f"avg_corr={s.avg_correction_cycles:.2f} avg_stall={s.avg_stall_retries:.2f} "
+            f"tokens={tok_str} share={share_str} tok/acc={tpa_str} cache={cache_str}"
         )
     print("  Weekly Burn (by reset interval):")
     if not report.weekly_burn:

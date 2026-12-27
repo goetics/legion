@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -40,6 +41,17 @@ class SliceMetrics:
     avg_correction_cycles: float
     avg_stall_retries: float
     outcome_counts: dict[str, int]
+    measured_attempts: int = 0
+    input_tokens: int = 0
+    cached_input_tokens: int = 0
+    output_tokens: int = 0
+    reasoning_tokens: int = 0
+    total_tokens: int = 0
+    tokens_per_accepted_task: float | None = None
+    cache_hit_rate: float | None = None
+    share_of_total_tokens: float | None = None
+    total_cost_usd: float | None = None
+    avg_duration_sec: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -52,6 +64,17 @@ class SliceMetrics:
             "avg_correction_cycles": self.avg_correction_cycles,
             "avg_stall_retries": self.avg_stall_retries,
             "outcome_counts": self.outcome_counts,
+            "measured_attempts": self.measured_attempts,
+            "input_tokens": self.input_tokens,
+            "cached_input_tokens": self.cached_input_tokens,
+            "output_tokens": self.output_tokens,
+            "reasoning_tokens": self.reasoning_tokens,
+            "total_tokens": self.total_tokens,
+            "tokens_per_accepted_task": self.tokens_per_accepted_task,
+            "cache_hit_rate": self.cache_hit_rate,
+            "share_of_total_tokens": self.share_of_total_tokens,
+            "total_cost_usd": self.total_cost_usd,
+            "avg_duration_sec": self.avg_duration_sec,
         }
 
 
@@ -94,6 +117,8 @@ class ReportResult:
     reserve_floor_bps: int
     by_slice: tuple[SliceMetrics, ...]
     weekly_burn: tuple[WeeklyBurnMetrics, ...]
+    total_tokens: int = 0
+    total_cost_usd: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -106,6 +131,8 @@ class ReportResult:
             },
             "corrupt_records": self.corrupt_records,
             "reserve_floor_bps": self.reserve_floor_bps,
+            "total_tokens": self.total_tokens,
+            "total_cost_usd": self.total_cost_usd,
             "by_slice": [s.to_dict() for s in self.by_slice],
             "weekly_burn": [w.to_dict() for w in self.weekly_burn],
         }
@@ -130,12 +157,46 @@ def parse_since_window(raw: str | None, *, now_utc: datetime) -> datetime | None
     return parse_utc(text)
 
 
+def _opt_non_neg_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value >= 0 else None
+
+
+def _opt_non_neg_float(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    val = float(value)
+    return val if math.isfinite(val) and val >= 0.0 else None
+
+
+_AttemptRow = tuple[
+    int,
+    str,
+    str,
+    str,
+    str,
+    str,
+    str,
+    str,
+    str,
+    str,
+    int | None,
+    int | None,
+    int | None,
+    int | None,
+    int | None,
+    float | None,
+    float | None,
+]
+
+
 def _read_validated_attempts(
     path: Path,
-) -> tuple[list[tuple[int, str, str, str, str, str, str, str, str, str]], int]:
+) -> tuple[list[_AttemptRow], int]:
     if not path.is_file():
         return [], 0
-    rows: list[tuple[int, str, str, str, str, str, str, str, str, str]] = []
+    rows: list[_AttemptRow] = []
     corrupt = 0
     try:
         with path.open("rb") as fh:
@@ -161,6 +222,15 @@ def _read_validated_attempts(
                 except InvalidInputError:
                     corrupt += 1
                     continue
+                inp = _opt_non_neg_int(obj.get("input_tokens"))
+                cached = _opt_non_neg_int(obj.get("cached_input_tokens"))
+                out = _opt_non_neg_int(obj.get("output_tokens"))
+                reasoning = _opt_non_neg_int(obj.get("reasoning_tokens"))
+                total = _opt_non_neg_int(obj.get("total_tokens"))
+                if total is None and inp is not None and out is not None:
+                    total = inp + out
+                dur = _opt_non_neg_float(obj.get("duration_sec"))
+                cost = _opt_non_neg_float(obj.get("cost_usd"))
                 rows.append(
                     (
                         line_no,
@@ -173,6 +243,13 @@ def _read_validated_attempts(
                         obj["model"],
                         obj["kind"],
                         obj["outcome"],
+                        inp,
+                        cached,
+                        out,
+                        reasoning,
+                        total,
+                        dur,
+                        cost,
                     )
                 )
     except OSError as exc:
@@ -289,13 +366,20 @@ def generate_report(
                 provider VARCHAR,
                 model VARCHAR,
                 kind VARCHAR,
-                outcome VARCHAR
+                outcome VARCHAR,
+                input_tokens BIGINT,
+                cached_input_tokens BIGINT,
+                output_tokens BIGINT,
+                reasoning_tokens BIGINT,
+                total_tokens BIGINT,
+                duration_sec DOUBLE,
+                cost_usd DOUBLE
             )
             """
         )
         if attempts_rows:
             conn.executemany(
-                "INSERT INTO raw_attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO raw_attempts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 attempts_rows,
             )
 
@@ -338,6 +422,13 @@ def generate_report(
                     model,
                     kind,
                     outcome,
+                    input_tokens,
+                    cached_input_tokens,
+                    output_tokens,
+                    reasoning_tokens,
+                    total_tokens,
+                    duration_sec,
+                    cost_usd,
                     ROW_NUMBER() OVER (
                         PARTITION BY event_id
                         ORDER BY CAST(recorded_at_utc AS TIMESTAMPTZ) ASC, line_no ASC
@@ -346,7 +437,9 @@ def generate_report(
             )
             SELECT
                 line_no, event_id, ts, campaign_id, task_id, attempt_id,
-                provider, model, kind, outcome
+                provider, model, kind, outcome,
+                input_tokens, cached_input_tokens, output_tokens, reasoning_tokens,
+                total_tokens, duration_sec, cost_usd
             FROM ranked
             WHERE rn = 1
               AND (? IS NULL OR ts < CAST(? AS TIMESTAMPTZ))
@@ -433,20 +526,88 @@ def generate_report(
         for p_val, m_val, k_val, out_val, cnt_val in outcome_rows:
             outcomes_map.setdefault((str(p_val), str(m_val), str(k_val)), {})[str(out_val)] = int(cnt_val)
 
-        by_slice = tuple(
-            SliceMetrics(
-                provider=str(row[0]),
-                model=str(row[1]),
-                kind=str(row[2]),
-                total_tasks=int(row[3]),
-                accepted_tasks=int(row[4]),
-                first_pass_acceptance_rate=round(float(row[5]), 4) if row[5] is not None else None,
-                avg_correction_cycles=round(float(row[6]), 4),
-                avg_stall_retries=round(float(row[7]), 4),
-                outcome_counts=outcomes_map.get((str(row[0]), str(row[1]), str(row[2])), {}),
+        usage_rows = conn.execute(
+            """
+            SELECT
+                provider,
+                model,
+                kind,
+                COUNT(*) FILTER (WHERE total_tokens IS NOT NULL OR input_tokens IS NOT NULL)
+                    AS measured_attempts,
+                COALESCE(SUM(input_tokens), 0) AS sum_input,
+                COALESCE(SUM(cached_input_tokens), 0) AS sum_cached,
+                COALESCE(SUM(output_tokens), 0) AS sum_output,
+                COALESCE(SUM(reasoning_tokens), 0) AS sum_reasoning,
+                COALESCE(SUM(total_tokens), 0) AS sum_total,
+                SUM(cost_usd) AS sum_cost,
+                AVG(duration_sec) AS avg_dur
+            FROM scoped_attempts
+            GROUP BY provider, model, kind
+            """
+        ).fetchall()
+
+        usage_map: dict[
+            tuple[str, str, str],
+            tuple[int, int, int, int, int, int, float | None, float | None],
+        ] = {}
+        grand_total_tokens = 0
+        grand_cost_sum = 0.0
+        has_any_cost = False
+        for u_row in usage_rows:
+            key = (str(u_row[0]), str(u_row[1]), str(u_row[2]))
+            u_total = int(u_row[8])
+            u_cost = round(float(u_row[9]), 6) if u_row[9] is not None else None
+            u_dur = round(float(u_row[10]), 3) if u_row[10] is not None else None
+            grand_total_tokens += u_total
+            if u_cost is not None:
+                grand_cost_sum += u_cost
+                has_any_cost = True
+            usage_map[key] = (
+                int(u_row[3]),
+                int(u_row[4]),
+                int(u_row[5]),
+                int(u_row[6]),
+                int(u_row[7]),
+                u_total,
+                u_cost,
+                u_dur,
             )
-            for row in slice_rows
-        )
+
+        by_slice_list: list[SliceMetrics] = []
+        for row in slice_rows:
+            s_key = (str(row[0]), str(row[1]), str(row[2]))
+            accepted = int(row[4])
+            m_att, s_in, s_cached, s_out, s_reason, s_total, s_cost, s_dur = usage_map.get(
+                s_key, (0, 0, 0, 0, 0, 0, None, None)
+            )
+            tok_per_acc = round(s_total / float(accepted), 1) if (accepted > 0 and s_total > 0) else None
+            cache_rate = round(s_cached / float(s_in), 4) if s_in > 0 else None
+            tok_share = round(s_total / float(grand_total_tokens), 4) if grand_total_tokens > 0 else None
+            by_slice_list.append(
+                SliceMetrics(
+                    provider=s_key[0],
+                    model=s_key[1],
+                    kind=s_key[2],
+                    total_tasks=int(row[3]),
+                    accepted_tasks=accepted,
+                    first_pass_acceptance_rate=round(float(row[5]), 4) if row[5] is not None else None,
+                    avg_correction_cycles=round(float(row[6]), 4),
+                    avg_stall_retries=round(float(row[7]), 4),
+                    outcome_counts=outcomes_map.get(s_key, {}),
+                    measured_attempts=m_att,
+                    input_tokens=s_in,
+                    cached_input_tokens=s_cached,
+                    output_tokens=s_out,
+                    reasoning_tokens=s_reason,
+                    total_tokens=s_total,
+                    tokens_per_accepted_task=tok_per_acc,
+                    cache_hit_rate=cache_rate,
+                    share_of_total_tokens=tok_share,
+                    total_cost_usd=s_cost,
+                    avg_duration_sec=s_dur,
+                )
+            )
+        by_slice = tuple(by_slice_list)
 
         # Weekly burn grouped by normalized provider reset instant (UTC fixed 168-hour interval).
         burn_rows = conn.execute(
@@ -569,6 +730,8 @@ def generate_report(
             reserve_floor_bps=reserve_floor_bps,
             by_slice=by_slice,
             weekly_burn=tuple(weekly_burn),
+            total_tokens=grand_total_tokens,
+            total_cost_usd=round(grand_cost_sum, 6) if has_any_cost else None,
         )
     except Exception as exc:
         if isinstance(exc, (InvalidInputError, StorageError)):
