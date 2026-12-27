@@ -255,7 +255,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_decide = sub.add_parser(
         "decide",
         parents=[sub_common],
-        help="Run a calibrated System One decision batch via Gemini Decision 2 (OpenRouter)",
+        help="Run a calibrated System One decision batch via Gemini Decision 2 (direct_first: Google direct with OpenRouter failover)",
     )
     p_decide.add_argument("--route-id", required=True, help="Route identifier")
     p_decide.add_argument(
