@@ -7,6 +7,7 @@ import json
 import sys
 import uuid
 from collections.abc import Sequence
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -24,9 +25,11 @@ from legion.domain.errors import (
     EXIT_INVALID_INPUT,
     EXIT_NO_ELIGIBLE_PROVIDER,
     EXIT_OK,
+    EXIT_POLICY_VIOLATION,
     EXIT_QUOTA_UNAVAILABLE,
     InvalidInputError,
     LegionError,
+    WorktreePolicyError,
 )
 from legion.domain.models import (
     SCHEMA_VERSION,
@@ -48,6 +51,7 @@ from legion.domain.models import (
 )
 from legion.service import ExecResult, LegionService, QuotaResult, RecordResult
 from legion.telemetry.reporter import ReportResult
+from legion.worktree import check_worktree, clean_worktree, create_worktree_job, extract_patch
 
 
 class _LegionArgumentParser(argparse.ArgumentParser):
@@ -313,6 +317,27 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_cal.add_argument("--choice-tau-confidence", type=float, default=None, help="Optional choice cutoff")
     p_cal.add_argument("--score-tau-confidence", type=float, default=None, help="Optional score cutoff")
+
+    worktree = sub.add_parser("worktree", parents=[sub_common], help="Guard a worker's Git changes")
+    actions = worktree.add_subparsers(dest="worktree_action", required=True)
+    create = actions.add_parser("create", parents=[sub_common])
+    create.add_argument("--repo-root", type=Path, default=Path())
+    create.add_argument("--job-id")
+    create.add_argument("--owned-path", "--owned", action="append", required=True)
+    create.add_argument("--locked-test-path", "--locked-test", action="append", default=[])
+    create.add_argument("--allow-symlinks", action="store_true")
+    create.add_argument("--allow-submodules", action="store_true")
+    create.add_argument("--strict-ignored", action="store_true")
+    create.add_argument("--strict-suppressions", action="store_true")
+    for action in ("check", "patch", "clean"):
+        command = actions.add_parser(action, parents=[sub_common])
+        command.add_argument("--job-dir", type=Path, required=True)
+        if action != "clean":
+            command.add_argument("--worker-exit-code", type=int)
+            command.add_argument("--allow-skip-delta", action="store_true")
+            command.add_argument("--allow-suppression-delta", action="store_true")
+        if action == "patch":
+            command.add_argument("--allow-advanced-head", action="store_true")
 
     return parser
 
@@ -736,6 +761,52 @@ def _run_calibrate(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _run_worktree(args: argparse.Namespace) -> int:
+    exit_code = EXIT_OK
+    if args.worktree_action == "create":
+        job_dir, policy = create_worktree_job(
+            args.repo_root,
+            resolve_state_dir(args.state_dir),
+            args.owned_path,
+            args.locked_test_path,
+            job_id=args.job_id,
+            allow_symlinks=args.allow_symlinks,
+            allow_submodules=args.allow_submodules,
+            strict_ignored=args.strict_ignored,
+            strict_suppressions=args.strict_suppressions,
+        )
+        payload = {**asdict(policy), "job_dir": str(job_dir)}
+    elif args.worktree_action == "check":
+        result = check_worktree(
+            args.job_dir,
+            worker_exit_code=args.worker_exit_code,
+            allow_skip_delta=args.allow_skip_delta,
+            allow_suppression_delta=args.allow_suppression_delta,
+        )
+        payload = asdict(result)
+        if not result.ok:
+            exit_code = EXIT_POLICY_VIOLATION
+    elif args.worktree_action == "patch":
+        payload = asdict(
+            extract_patch(
+                args.job_dir,
+                worker_exit_code=args.worker_exit_code,
+                allow_advanced_head=args.allow_advanced_head,
+                allow_skip_delta=args.allow_skip_delta,
+                allow_suppression_delta=args.allow_suppression_delta,
+            )
+        )
+    else:
+        clean_worktree(args.job_dir)
+        payload = {"job_dir": str(args.job_dir), "ok": True}
+    if args.as_json:
+        _print_json({"schema_version": SCHEMA_VERSION, **payload})
+    else:
+        for key, value in payload.items():
+            print(f"{key} {value}")
+    return exit_code
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     has_separator = "--" in raw_argv
@@ -773,6 +844,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if has_separator and args.command != "exec":
             raise InvalidInputError(f"Unexpected '--' passthrough command for subcommand {args.command!r}")
+        if args.command == "worktree":
+            return _run_worktree(args)
         config = load_config(args.config)
         state_dir = resolve_state_dir(args.state_dir)
         service = LegionService(config=config, state_dir=state_dir, clock=clock)
@@ -795,16 +868,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise InvalidInputError(f"Unsupported command: {args.command}")
     except LegionError as exc:
         if args.as_json:
-            _print_json(
-                {
-                    "schema_version": SCHEMA_VERSION,
-                    "error": {
-                        "code": exc.error_code,
-                        "message": str(exc),
-                        "exit_code": exc.exit_code,
-                    },
-                }
-            )
+            error: dict[str, Any] = {"code": exc.error_code, "message": str(exc), "exit_code": exc.exit_code}
+            if isinstance(exc, WorktreePolicyError) and exc.details is not None:
+                error["details"] = exc.details
+            _print_json({"schema_version": SCHEMA_VERSION, "error": error})
         else:
             print(f"error [{exc.error_code}]: {exc}", file=sys.stderr)
         return exc.exit_code

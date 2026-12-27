@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 EXIT_OK = 0
+EXIT_POLICY_VIOLATION = 1
 EXIT_INVALID_INPUT = 2
 EXIT_NO_ELIGIBLE_PROVIDER = 3
 EXIT_QUOTA_UNAVAILABLE = 4
@@ -20,6 +23,15 @@ class LegionError(Exception):
         super().__init__(message)
         if error_code is not None:
             self.error_code = error_code
+
+
+class WorktreePolicyError(LegionError):
+    exit_code = EXIT_POLICY_VIOLATION
+    error_code = "WORKTREE_POLICY_VIOLATION"
+
+    def __init__(self, message: str, *, details: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.details = details
 
 
 class InvalidInputError(LegionError):
