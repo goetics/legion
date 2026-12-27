@@ -51,6 +51,7 @@ from legion.domain.models import (
 )
 from legion.service import ExecResult, LegionService, QuotaResult, RecordResult
 from legion.telemetry.reporter import ReportResult
+from legion.worker import run_worker
 from legion.worktree import check_worktree, clean_worktree, create_worktree_job, extract_patch
 
 
@@ -317,6 +318,23 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p_cal.add_argument("--choice-tau-confidence", type=float, default=None, help="Optional choice cutoff")
     p_cal.add_argument("--score-tau-confidence", type=float, default=None, help="Optional score cutoff")
+
+    worker = sub.add_parser("worker", parents=[sub_common], help="Run a provider worker")
+    worker_actions = worker.add_subparsers(dest="worker_action", required=True)
+    run = worker_actions.add_parser("run", parents=[sub_common])
+    run.add_argument("--provider", choices=["prime", "codex", "agy"], required=True)
+    run.add_argument("--mode", choices=["implement", "review"], required=True)
+    run.add_argument("--repo", type=Path, required=True)
+    run.add_argument("--owned", action="append", default=[])
+    run.add_argument("--locked-test", action="append", default=[])
+    run.add_argument("--model")
+    run.add_argument("--effort")
+    run.add_argument("--gate")
+    run.add_argument("--max-turns", type=int, default=15)
+    run.add_argument("--timeout-sec", type=float)
+    run.add_argument("--task-file", type=Path)
+    run.add_argument("--strict-ignored", action="store_true")
+    run.add_argument("--strict-suppressions", action="store_true")
 
     worktree = sub.add_parser("worktree", parents=[sub_common], help="Guard a worker's Git changes")
     actions = worktree.add_subparsers(dest="worktree_action", required=True)
@@ -761,6 +779,49 @@ def _run_calibrate(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _render_job(payload: dict[str, Any], *, as_json: bool) -> None:
+    if as_json:
+        _print_json({"schema_version": SCHEMA_VERSION, **payload})
+    else:
+        for key, value in payload.items():
+            print(f"{key} {value}")
+
+
+def _run_worker(args: argparse.Namespace) -> int:
+    try:
+        if args.task_file is not None:
+            task = args.task_file.read_text(encoding="utf-8")
+        elif sys.stdin.isatty():
+            raise InvalidInputError("Provide a task via --task-file or stdin")
+        else:
+            task = sys.stdin.read()
+    except (OSError, UnicodeError) as exc:
+        raise InvalidInputError(f"Cannot read worker task: {exc}") from exc
+
+    result = run_worker(
+        repo_root=args.repo,
+        state_dir=resolve_state_dir(args.state_dir),
+        provider=args.provider,
+        mode=args.mode,
+        task=task,
+        owned_paths=args.owned,
+        locked_test_paths=args.locked_test,
+        model=args.model,
+        effort=args.effort,
+        gate_cmd=args.gate,
+        max_turns=args.max_turns,
+        timeout_sec=args.timeout_sec,
+        strict_ignored=args.strict_ignored,
+        strict_suppressions=args.strict_suppressions,
+    )
+    _render_job(asdict(result), as_json=args.as_json)
+    if result.exit_code != 0 or result.timed_out or result.spawn_error is not None:
+        return EXIT_EXEC_FAILED
+    if result.mode == "implement" and (result.check_result is None or not result.check_result.ok):
+        return EXIT_POLICY_VIOLATION
+    return EXIT_OK
+
+
 def _run_worktree(args: argparse.Namespace) -> int:
     exit_code = EXIT_OK
     if args.worktree_action == "create":
@@ -799,11 +860,7 @@ def _run_worktree(args: argparse.Namespace) -> int:
     else:
         clean_worktree(args.job_dir)
         payload = {"job_dir": str(args.job_dir), "ok": True}
-    if args.as_json:
-        _print_json({"schema_version": SCHEMA_VERSION, **payload})
-    else:
-        for key, value in payload.items():
-            print(f"{key} {value}")
+    _render_job(payload, as_json=args.as_json)
     return exit_code
 
 
@@ -846,6 +903,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise InvalidInputError(f"Unexpected '--' passthrough command for subcommand {args.command!r}")
         if args.command == "worktree":
             return _run_worktree(args)
+        if args.command == "worker":
+            return _run_worker(args)
         config = load_config(args.config)
         state_dir = resolve_state_dir(args.state_dir)
         service = LegionService(config=config, state_dir=state_dir, clock=clock)

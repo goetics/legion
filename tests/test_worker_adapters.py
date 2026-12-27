@@ -1,0 +1,330 @@
+"""Exercise provider commands and worker jobs with disposable Git repositories."""
+
+import io
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from legion.cli.main import main
+from legion.domain.errors import (
+    EXIT_EXEC_FAILED,
+    EXIT_INVALID_INPUT,
+    EXIT_OK,
+    EXIT_POLICY_VIOLATION,
+    InvalidInputError,
+)
+from legion.worker import build_worker_command, build_worker_prompt, run_worker
+from legion.worktree import extract_patch
+
+
+def test_worker_prompts() -> None:
+    with pytest.raises(InvalidInputError):
+        build_worker_prompt(" \n", mode="review")
+    prompt = build_worker_prompt(
+        "  Fix it  ", mode="implement", owned_paths=["owned.py"], locked_test_paths=["locked.py"]
+    )
+    assert prompt.endswith("\n\nFix it")
+    for instruction in (
+        "worktree",
+        "owned.py",
+        "locked.py",
+        "commit",
+        "push",
+        "reset",
+        "delegate",
+        "weaken checks",
+        "STATUS: CONFLICT",
+        "evidence",
+    ):
+        assert instruction in prompt
+    review = build_worker_prompt("Find bugs", mode="review")
+    assert "read-only" in review
+    assert "prioritized findings" in review
+    assert "file paths and line numbers" in review
+    assert review.endswith("\n\nFind bugs")
+
+
+def test_prime_command(tmp_path: Path) -> None:
+    report = tmp_path / "report"
+    spec = build_worker_command(
+        "prime", mode="implement", prompt="task", report_path=report, gate_cmd="make check", max_turns=3
+    )
+    assert spec.argv == (
+        "prime-agent",
+        "--autonomous",
+        "--autonomous-max-turns",
+        "3",
+        "--autonomous-gate",
+        "make check",
+        "task",
+    )
+    assert spec.env == {"RLM_MAX_DEPTH": "0", "LEGION_WORKER_ACTIVE": "1"}
+    assert spec.stdin_text is None
+    assert spec.report_path == report
+    with pytest.raises(InvalidInputError, match="prime worker only supports implement mode"):
+        build_worker_command("prime", mode="review", prompt="task", report_path=report)
+
+
+@pytest.mark.parametrize(
+    ("mode", "sandbox", "agy_mode"),
+    [
+        ("implement", "workspace-write", "accept-edits"),
+        ("review", "read-only", "plan"),
+    ],
+)
+def test_codex_and_agy_commands(tmp_path: Path, mode: str, sandbox: str, agy_mode: str) -> None:
+    report = tmp_path / "report"
+    codex = build_worker_command(
+        "codex", mode=mode, prompt="task", report_path=report, model="model", effort="high"
+    )
+    assert codex.argv == (
+        "codex",
+        "exec",
+        "--ephemeral",
+        "--json",
+        "--sandbox",
+        sandbox,
+        "-o",
+        str(report),
+        "--model",
+        "model",
+        "-c",
+        'model_reasoning_effort="high"',
+        "-",
+    )
+    assert codex.env == {"GEMINI_CODEX_WORKER": "1", "LEGION_WORKER_ACTIVE": "1"}
+    assert codex.stdin_text == "task"
+    agy = build_worker_command(
+        "agy", mode=mode, prompt="task", report_path=report, model="model", effort="high", timeout_sec=9.9
+    )
+    assert agy.argv == (
+        "agy",
+        "--print",
+        "--output-format",
+        "json",
+        "--disable-slash-commands",
+        "--sandbox",
+        "--mode",
+        agy_mode,
+        "--model",
+        "model",
+        "--effort",
+        "high",
+        "--print-timeout",
+        "9s",
+        "task",
+    )
+    assert agy.env == {"LEGION_AGY_WORKER": "1", "LEGION_WORKER_ACTIVE": "1"}
+    assert agy.stdin_text is None
+
+
+@pytest.mark.parametrize("marker", ["LEGION_WORKER_ACTIVE", "GEMINI_CODEX_WORKER", "LEGION_AGY_WORKER"])
+def test_nested_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, marker: str) -> None:
+    monkeypatch.setenv(marker, "1")
+    with pytest.raises(InvalidInputError, match="Nested worker execution refused"):
+        run_worker(tmp_path, tmp_path / "state", "codex", "review", "task")
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+
+@pytest.fixture
+def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    for marker in ("LEGION_WORKER_ACTIVE", "GEMINI_CODEX_WORKER", "LEGION_AGY_WORKER"):
+        monkeypatch.delenv(marker, raising=False)
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q")
+    _git(root, "config", "user.name", "Test")
+    _git(root, "config", "user.email", "test@example.invalid")
+    _git(root, "config", "commit.gpgsign", "false")
+    (root / "owned.py").write_text("value = 1\n")
+    (root / "locked.py").write_text("assert True\n")
+    _git(root, "add", ".")
+    _git(root, "commit", "-qm", "base")
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("Update value\n"))
+    return root
+
+
+def _fake(repo: Path, binary: str, body: str) -> None:
+    script = repo.parent / binary
+    script.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "from pathlib import Path\n"
+        "assert os.environ['LEGION_WORKER_ACTIVE'] == '1'\n"
+        "assert os.getpid() == os.getsid(0)\n"
+        "print(Path.cwd(), file=sys.stderr)\n" + body
+    )
+    script.chmod(0o700)
+
+
+def _cli(repo: Path, provider: str, mode: str = "implement") -> list[str]:
+    args = [
+        "worker",
+        "run",
+        "--provider",
+        provider,
+        "--mode",
+        mode,
+        "--repo",
+        str(repo),
+        "--state-dir",
+        str(repo.parent / "state"),
+        "--json",
+    ]
+    if mode == "implement":
+        args.extend(["--owned", "owned.py", "--locked-test", "locked.py"])
+    return args
+
+
+@pytest.mark.parametrize(
+    ("provider", "binary"), [("codex", "codex"), ("agy", "agy"), ("prime", "prime-agent")]
+)
+def test_owned_edit(repo: Path, capsys: pytest.CaptureFixture[str], provider: str, binary: str) -> None:
+    _fake(
+        repo,
+        binary,
+        """
+args = sys.argv[1:]
+if args[-1] == "-":
+    assert os.environ["GEMINI_CODEX_WORKER"] == "1"
+    prompt = sys.stdin.read()
+    Path(args[args.index("-o") + 1]).write_text("codex report")
+else:
+    prompt = args[-1]
+    if "--mode" in args:
+        assert os.environ["LEGION_AGY_WORKER"] == "1"
+    else:
+        assert os.environ["RLM_MAX_DEPTH"] == "0"
+assert "owned.py" in prompt and "locked.py" in prompt and prompt.endswith("Update value")
+Path("owned.py").write_text("value = 2\\n")
+print("worker output")
+""",
+    )
+    assert main(_cli(repo, provider)) == EXIT_OK
+    result = json.loads(capsys.readouterr().out)
+    job = Path(result["job_dir"])
+    assert result["exit_code"] == 0
+    assert result["check_result"]["ok"]
+    assert result["base_head"] == _git(repo, "rev-parse", "HEAD")
+    assert (job / "meta/exit").read_text().strip() == "0"
+    assert Path(result["stderr_log"]).read_text().strip() == result["worktree_path"]
+    assert Path(result["stdout_log"]).read_text() == "worker output\n"
+    expected = "codex report" if provider == "codex" else "worker output\n"
+    assert Path(result["report_path"]).read_text() == expected
+    assert extract_patch(job).touched_paths == ("owned.py",)
+    assert not _git(repo, "status", "--porcelain")
+
+
+def test_locked_test_violation(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _fake(repo, "agy", 'Path("locked.py").write_text("assert False\\n")\n')
+    assert main(_cli(repo, "agy")) == EXIT_POLICY_VIOLATION
+    result = json.loads(capsys.readouterr().out)
+    assert result["exit_code"] == 0
+    assert not result["check_result"]["ok"]
+    assert any(v["code"] == "LOCKED_TEST_MODIFIED" for v in result["check_result"]["violations"])
+    assert (Path(result["job_dir"]) / "wt/locked.py").read_text() == "assert False\n"
+
+
+@pytest.mark.parametrize(("body", "exit_code"), [("sys.exit(7)\n", 7), ("", None)])
+def test_exec_failure(
+    repo: Path, capsys: pytest.CaptureFixture[str], body: str, exit_code: int | None
+) -> None:
+    if body:
+        _fake(repo, "prime-agent", body)
+    else:
+        binary = repo.parent / "prime-agent"
+        binary.write_text("#!/missing/interpreter\n")
+        binary.chmod(0o700)
+    assert main(_cli(repo, "prime")) == EXIT_EXEC_FAILED
+    result = json.loads(capsys.readouterr().out)
+    assert result["exit_code"] == exit_code
+    assert bool(result["spawn_error"]) == (exit_code is None)
+
+
+def test_review(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _fake(
+        repo,
+        "agy",
+        """
+assert "--sandbox" in sys.argv
+assert sys.argv[sys.argv.index("--mode") + 1] == "plan"
+assert "read-only" in sys.argv[-1] and sys.argv[-1].endswith("Review this")
+print("findings")
+""",
+    )
+    task_file = repo.parent / "task"
+    task_file.write_text("Review this")
+    assert main([*_cli(repo, "agy", "review"), "--task-file", str(task_file)]) == EXIT_OK
+    result = json.loads(capsys.readouterr().out)
+    assert result["worktree_path"] is None
+    assert result["check_result"] is None
+    assert Path(result["stderr_log"]).read_text().strip() == str(repo)
+    assert Path(result["report_path"]).read_text() == "findings\n"
+    assert Path(result["job_dir"]).parent.name == "worker_reviews"
+    assert not (repo.parent / "state/worktree_jobs").exists()
+    assert not _git(repo, "status", "--porcelain")
+
+
+def test_timeout_reaps_group(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    _fake(
+        repo,
+        "codex",
+        """
+import signal, subprocess, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+print(child.pid, flush=True)
+time.sleep(60)
+""",
+    )
+    assert main([*_cli(repo, "codex"), "--timeout-sec", "0.5"]) == EXIT_EXEC_FAILED
+    result = json.loads(capsys.readouterr().out)
+    assert result["timed_out"]
+    pid = int(Path(result["stdout_log"]).read_text())
+    status = Path(f"/proc/{pid}/status")
+    if status.exists():
+        assert "State:\tZ" in status.read_text()
+
+
+def test_run_worker(repo: Path) -> None:
+    _fake(repo, "prime-agent", 'Path("owned.py").write_text("value = 3\\n")\n')
+    result = run_worker(
+        repo,
+        repo.parent / "state",
+        "prime",
+        "implement",
+        "Update value",
+        owned_paths=["owned.py"],
+        job_id="edit",
+    )
+    assert result.job_id == "edit"
+    assert result.exit_code == 0
+    assert result.check_result is not None
+    assert result.check_result.ok
+    assert extract_patch(Path(result.job_dir)).touched_paths == ("owned.py",)
+
+
+def test_review_requires_external_state(repo: Path) -> None:
+    _fake(repo, "agy", "sys.exit(1)\n")
+    with pytest.raises(InvalidInputError, match="outside the repository"):
+        run_worker(repo, repo / "state", "agy", "review", "Review")
+    assert not (repo / "state").exists()
+
+
+def test_invalid_inputs(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PATH", str(repo.parent))
+    state = repo.parent / "state"
+    for options in ({"timeout_sec": 0}, {"max_turns": 0}, {}):
+        with pytest.raises(InvalidInputError):
+            run_worker(repo, state, "agy", "review", "task", **options)
+    assert not state.exists()
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    assert main(_cli(repo, "agy", "review")) == EXIT_INVALID_INPUT
