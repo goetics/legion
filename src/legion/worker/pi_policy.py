@@ -189,11 +189,13 @@ def inspect_models(
                         "https://openrouter.ai/docs/guides/privacy/provider-logging",
                         "https://openrouter.ai/api/v1/endpoints/zdr",
                     ],
-                    "training": "unknown",
+                    "training": "no" if listed and model.tag == "decart/fp4" else "unknown",
                     "content_retention": "zdr" if listed else "unknown",
                     "product_improvement": "yes" if model.tag.startswith("nvidia") else "unknown",
-                    "policy_verified_at": POLICY_DATE.isoformat(),
-                    "policy_stale": (datetime.now(UTC).date() - POLICY_DATE).days > 30,
+                    "policy_verified_at": (policy or {}).get("verified_at")
+                    if verified
+                    else POLICY_DATE.isoformat(),
+                    "policy_stale": not verified and (datetime.now(UTC).date() - POLICY_DATE).days > 30,
                     "eligible": reason is None,
                     "reason": reason,
                 }

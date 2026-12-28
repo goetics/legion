@@ -233,6 +233,7 @@ class CoordStore:
                 disp_cols = {r["name"] for r in conn.execute("PRAGMA table_info(dispatches)").fetchall()}
                 for col_name, col_type in (
                     ("privacy", "TEXT"),
+                    ("repo", "TEXT"),
                     ("input_tokens", "INTEGER"),
                     ("cached_input_tokens", "INTEGER"),
                     ("output_tokens", "INTEGER"),
@@ -600,6 +601,7 @@ class CoordStore:
             req_wk_bps=req_wk_bps,
         )
         with self._write_tx() as conn:
+            self._check_privacy(conn, request)
             now_utc = clock.now_utc()
             self._expire_overdue_leases_tx(conn, now_utc)
 
@@ -718,8 +720,8 @@ class CoordStore:
                 INSERT INTO dispatches (
                     dispatch_id, lease_id, campaign_id, task_id, attempt_id,
                     kind, provider, model, harness_alias, role, effort,
-                    state, created_at_utc, request_fingerprint, privacy
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    state, created_at_utc, request_fingerprint, privacy, repo
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     dispatch_id,
@@ -737,6 +739,7 @@ class CoordStore:
                     now_str,
                     fingerprint,
                     request.privacy,
+                    request.repo,
                 ),
             )
             created_lease = LeaseRecord(
@@ -828,6 +831,7 @@ class CoordStore:
             kind=TaskKind(row["kind"]),
             provider=Provider(row["provider"]),
             privacy=Privacy(row["privacy"]) if row["privacy"] else None,
+            repo=row["repo"],
             model=str(row["model"]),
             harness_alias=str(row["harness_alias"]),
             role=str(row["role"]),
@@ -849,6 +853,27 @@ class CoordStore:
             cost_usd=float(row["cost_usd"]) if row["cost_usd"] is not None else None,
         )
 
+    @staticmethod
+    def _prior_privacy(conn: sqlite3.Connection, request: RouteRequest) -> Privacy | None:
+        rows = conn.execute(
+            "SELECT privacy FROM dispatches WHERE campaign_id=? AND task_id=?",
+            (request.campaign_id, request.task_id),
+        )
+        values = [Privacy(row["privacy"]) if row["privacy"] else Privacy.PRIVATE for row in rows]
+        return max(values, key=list(Privacy).index, default=None)
+
+    def prior_privacy(self, request: RouteRequest) -> Privacy | None:
+        """A new attempt cannot weaken a previous dispatch for the same task."""
+        with self._connect() as conn:
+            return self._prior_privacy(conn, request)
+
+    def _check_privacy(self, conn: sqlite3.Connection, request: RouteRequest) -> None:
+        previous = self._prior_privacy(conn, request)
+        if previous and list(Privacy).index(request.privacy or Privacy.PRIVATE) < list(Privacy).index(
+            previous
+        ):
+            raise InvalidInputError("Privacy changed during dispatch admission")
+
     def admit_non_metered_dispatch(
         self,
         *,
@@ -866,6 +891,7 @@ class CoordStore:
             req_wk_bps=0,
         )
         with self._write_tx() as conn:
+            self._check_privacy(conn, request)
             existing = conn.execute(
                 """
                 SELECT * FROM dispatches
@@ -896,8 +922,8 @@ class CoordStore:
                 INSERT INTO dispatches (
                     dispatch_id, lease_id, campaign_id, task_id, attempt_id,
                     kind, provider, model, harness_alias, role, effort,
-                    state, created_at_utc, request_fingerprint, privacy
-                ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    state, created_at_utc, request_fingerprint, privacy, repo
+                ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     dispatch_id,
@@ -914,6 +940,7 @@ class CoordStore:
                     now_str,
                     fingerprint,
                     request.privacy,
+                    request.repo,
                 ),
             )
             return dispatch_id, False

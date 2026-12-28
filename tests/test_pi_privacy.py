@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from legion.config import load_config
-from legion.domain.errors import NoEligibleProviderError
+from legion.domain.errors import InvalidInputError, NoEligibleProviderError
 from legion.domain.models import Privacy, RouteRequest, Sensitivity, SystemClock, TaskKind
 from legion.service import LegionService
 from legion.worker import pi_policy
@@ -117,3 +117,23 @@ def test_private_never_reads_credentials_without_zdr(tmp_path, monkeypatch):
     )
     assert options == {}
     assert error == "privacy_ineligible"
+
+
+def test_previous_attempt_and_local_discovery_do_not_relax(tmp_path, monkeypatch):
+    service = LegionService(config=load_config(), state_dir=tmp_path, clock=SystemClock())
+    monkeypatch.setattr(pi_policy, "public_data", lambda _: pytest.fail("network"))
+    service.route(RouteRequest("p", "t", "a", TaskKind.IMPLEMENTATION, Sensitivity.LOCAL_ONLY))
+    with pytest.raises(NoEligibleProviderError, match="privacy_ineligible"):
+        service.route(
+            RouteRequest(
+                "p",
+                "t",
+                "b",
+                TaskKind.IMPLEMENTATION,
+                Sensitivity.NONSENSITIVE,
+                pi_model="auto",
+                privacy=Privacy.PUBLIC,
+            )
+        )
+    with pytest.raises(InvalidInputError, match="privacy_ineligible"):
+        pi_policy.inspect_models(Privacy.LOCAL_ONLY)

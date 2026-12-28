@@ -412,6 +412,9 @@ class LegionService:
             privacy = Privacy.PRIVATE
         repo = Path(request.repo) if request.repo else None
         privacy = self._config.effective_privacy(privacy, repo)
+        previous = self._store.prior_privacy(request)
+        if previous:
+            privacy = max(privacy, previous, key=list(Privacy).index)
         if request.parent_dispatch_id:
             parent = self._store.get_dispatch(dispatch_id=request.parent_dispatch_id)
             if parent.campaign_id != request.campaign_id or parent.privacy is None:
@@ -668,6 +671,8 @@ class LegionService:
             is not target_disp.privacy
         ):
             raise InvalidInputError("privacy_ineligible: execution policy changed")
+        if target_disp.repo and Path(target_disp.repo).resolve() != (cwd or Path.cwd()).resolve():
+            raise InvalidInputError("Dispatch repository mismatch")
         if target_disp.provider is Provider.OPENROUTER:
             raise InvalidInputError("Pi dispatches require worker run")
         allowed_bins = self._config.allowed_binaries_for(target_disp.provider)
@@ -915,6 +920,8 @@ class LegionService:
                 f"provider {existing.provider.value!r}"
             )
 
+        if existing.repo and Path(existing.repo).resolve() != repo_root.resolve():
+            raise InvalidInputError("Dispatch repository mismatch")
         if (
             existing.privacy
             and self._config.effective_privacy(existing.privacy, repo_root) is not existing.privacy

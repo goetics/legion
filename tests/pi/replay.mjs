@@ -72,6 +72,14 @@ try {
     assert.equal(JSON.stringify(body).includes(config.key), false);
   }
   const review = { owned: [], gate: null, report: "review.txt", db: "review.sqlite3" };
+  for (const [response, failure] of [
+    [call("write", '{"path":"new.py","text":"bad"'), "malformed_tool_call"],
+    [call("write", {path: "new.py", text: "bad"}), "turn_limit"],
+  ]) {
+    const result = await replay([response], {...review, db: "malformed.db", owned: ["new.py"], turns: failure === "turn_limit" ? 1 : 2});
+    assert.equal(result.stats.error, failure);
+    assert.equal(fs.existsSync("new.py"), false);
+  }
   const privateResult = await replay([new Response("{}", {status: 503}), stream({content:"Done"}, "stop", {model:"z-ai/glm-5.3:free"})], {
     ...review, report: "private.txt", private: true,
     model: { id: "z-ai/glm-5.3:free", tag: "decart/fp4", effort: "low", reasoning: "effort" },

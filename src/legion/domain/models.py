@@ -367,6 +367,7 @@ class DispatchRecord:
     state: DispatchState
     created_at_utc: datetime
     privacy: Privacy | None = None
+    repo: str | None = None
     started_at_utc: datetime | None = None
     finished_at_utc: datetime | None = None
     exit_code: int | None = None

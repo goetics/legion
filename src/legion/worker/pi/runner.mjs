@@ -193,7 +193,9 @@ export async function run(options, send = fetch) {
       stats.verified = verify(options.gate);
       if (!stats.verified) fail("verification_failed");
     }
-    if (finalText && !finalText.includes(options.key) && (!stats.error || stats.error === "task_conflict")) fs.writeFileSync(options.report, finalText + "\n", { flag: "wx", mode: 0o600 });
+    if (finalText && !finalText.includes(options.key) && (!stats.error || stats.error === "task_conflict")) {
+      fs.writeFileSync(options.report, finalText + "\n", { flag: "wx", mode: 0o600 });
+    }
   } catch (error) {
     fail(error.name === "TimeoutError" ? "timeout" : "runner_error");
   } finally {
