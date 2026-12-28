@@ -80,3 +80,8 @@ Exit codes: `0` success, `2` invalid input/config/policy, `3` no eligible provid
 uv sync --dev
 make check
 ```
+
+
+## Pi workers
+
+[Install and use pi-runner](docs/pi-runner.md) for explicit free OpenRouter dispatch, endpoint discovery, privacy controls and bounded synthetic evaluation. The optional SDK runs inside Legion's existing worker lifecycle.
