@@ -8,7 +8,7 @@ from typing import Literal
 
 from legion.domain.errors import InvalidInputError
 
-WorkerProvider = Literal["prime", "codex", "agy"]
+WorkerProvider = Literal["prime", "codex", "agy", "pi"]
 WorkerMode = Literal["implement", "review"]
 
 

@@ -49,6 +49,7 @@ class WorkerRunResult:
     lease_state: str | None = None
     recorded_event_id: str | None = None
     recorded_outcome: str | None = None
+    diagnostics: dict[str, object] | None = None
 
 
 def _execute(

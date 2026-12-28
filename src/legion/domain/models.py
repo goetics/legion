@@ -19,6 +19,7 @@ class Provider(StrEnum):
     GOOGLE = "google"
     OPENAI = "openai"
     PRIME = "prime"
+    OPENROUTER = "openrouter"
     LOCAL = "local"
 
 
@@ -55,6 +56,13 @@ class Sensitivity(StrEnum):
     NONSENSITIVE = "nonsensitive"
     IN_HOUSE = "in_house"
     LOCAL_ONLY = "local_only"
+
+
+class Privacy(StrEnum):
+    PUBLIC = "public"
+    PRIVATE = "private"
+    RESTRICTED = "restricted"
+    LOCAL_ONLY = "local-only"
 
 
 class AssuranceTier(StrEnum):
@@ -358,6 +366,7 @@ class DispatchRecord:
     effort: str
     state: DispatchState
     created_at_utc: datetime
+    privacy: Privacy | None = None
     started_at_utc: datetime | None = None
     finished_at_utc: datetime | None = None
     exit_code: int | None = None
@@ -417,6 +426,10 @@ class RouteRequest:
     lease_ttl_sec: int = 1800
     refresh: bool = False
     dry_run: bool = False
+    pi_model: str | None = None
+    privacy: Privacy | None = None
+    parent_dispatch_id: str | None = None
+    repo: str | None = None
 
 
 @dataclass(frozen=True)
