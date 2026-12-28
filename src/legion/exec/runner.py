@@ -8,7 +8,7 @@ import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any
@@ -58,6 +58,12 @@ def run_subprocess(
     kill_grace_sec: float = 5.0,
     log_file: Path | None = None,
     stdout_to_stderr: bool = False,
+    input_data: bytes | None = None,
+    close_stdin: bool = False,
+    env: Mapping[str, str] | None = None,
+    executable: str | None = None,
+    stdout: IO[bytes] | None = None,
+    stderr: IO[bytes] | int | None = None,
     heartbeat_interval_sec: float | None = None,
     on_heartbeat: Callable[[], None] | None = None,
     clock: Clock | None = None,
@@ -67,9 +73,10 @@ def run_subprocess(
     start_mono = active_clock.monotonic()
     log_fh: IO[bytes] | None = None
 
+    install_signals = False
     try:
-        stdout_target: int | IO[bytes] | IO[str] | None = None
-        stderr_target: int | IO[bytes] | IO[str] | None = None
+        stdout_target: int | IO[bytes] | IO[str] | None = stdout
+        stderr_target: int | IO[bytes] | IO[str] | None = stderr
         if log_file is not None:
             log_file.parent.mkdir(parents=True, exist_ok=True)
             log_fh = log_file.open("wb")
@@ -83,9 +90,33 @@ def run_subprocess(
                 stdout_target = 2
             stderr_target = None
 
+        interrupted: list[int | None] = [None]
+        proc: subprocess.Popen[bytes] | None = None
+        install_signals = threading.current_thread() is threading.main_thread()
+        prev_sigint: Any = None
+        prev_sigterm: Any = None
+
+        def _handle_signal(signum: int, _frame: Any) -> None:
+            if interrupted[0] is None:
+                interrupted[0] = signum
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                if proc is not None:
+                    os.killpg(proc.pid, signum)
+
+        if install_signals:
+            prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
+
         try:
             proc = subprocess.Popen(
                 list(cmd),
+                executable=executable,
+                env=env,
+                stdin=subprocess.PIPE
+                if input_data is not None
+                else subprocess.DEVNULL
+                if close_stdin
+                else None,
                 cwd=str(cwd) if cwd is not None else None,
                 stdout=stdout_target,
                 stderr=stderr_target,
@@ -101,7 +132,6 @@ def run_subprocess(
                 spawn_error=str(exc),
             )
 
-        interrupted: list[int | None] = [None]
         stop_heartbeat = threading.Event()
         hb_thread: threading.Thread | None = None
 
@@ -117,26 +147,11 @@ def run_subprocess(
             hb_thread = threading.Thread(target=_heartbeat_loop, name="legion-lease-hb", daemon=True)
             hb_thread.start()
 
-        install_signals = threading.current_thread() is threading.main_thread()
-        prev_sigint: Any = None
-        prev_sigterm: Any = None
-
-        def _handle_signal(signum: int, _frame: Any) -> None:
-            if interrupted[0] is None:
-                interrupted[0] = signum
-            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                os.killpg(os.getpgid(proc.pid), signum)
-
-        if install_signals:
-            prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
-            prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
-
         timed_out = False
         try:
             deadline = (start_mono + timeout_sec) if timeout_sec is not None else None
             while True:
                 if interrupted[0] is not None:
-                    _reap_process_group(proc, grace_sec=kill_grace_sec)
                     break
 
                 slice_timeout = 0.1
@@ -144,32 +159,37 @@ def run_subprocess(
                     remaining = deadline - active_clock.monotonic()
                     if remaining <= 0:
                         timed_out = True
-                        _reap_process_group(proc, grace_sec=kill_grace_sec)
                         break
                     slice_timeout = min(slice_timeout, remaining)
 
                 try:
-                    proc.wait(timeout=slice_timeout)
+                    if proc.stdin is not None:
+                        proc.communicate(input=input_data, timeout=slice_timeout)
+                    else:
+                        proc.wait(timeout=slice_timeout)
                     break
                 except subprocess.TimeoutExpired:
+                    input_data = None
                     continue
         finally:
             stop_heartbeat.set()
             if hb_thread is not None:
                 hb_thread.join(timeout=1.0)
-            if install_signals:
-                signal.signal(signal.SIGINT, prev_sigint)
-                signal.signal(signal.SIGTERM, prev_sigterm)
-            if proc.poll() is None:
+            if proc.poll() is None or stdout is not None or interrupted[0] is not None:
                 _reap_process_group(proc, grace_sec=kill_grace_sec)
+            if proc.stdin is not None:
+                proc.stdin.close()
 
         duration = max(0.0, active_clock.monotonic() - start_mono)
         return ExecRunResult(
-            exit_code=proc.returncode,
+            exit_code=proc.returncode if interrupted[0] is None else -interrupted[0],
             timed_out=timed_out,
             interrupted_signal=interrupted[0],
             duration_sec=duration,
         )
     finally:
+        if install_signals:
+            signal.signal(signal.SIGINT, prev_sigint)
+            signal.signal(signal.SIGTERM, prev_sigterm)
         if log_fh is not None:
             log_fh.close()

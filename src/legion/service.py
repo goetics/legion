@@ -432,7 +432,7 @@ class LegionService:
                 raise NoEligibleProviderError("privacy_ineligible: Pi requires nonsensitive scope")
             if privacy is Privacy.PRIVATE and not self._config.pi_private:
                 raise NoEligibleProviderError("privacy_ineligible: no current private approval")
-            if norm_kind not in {TaskKind.IMPLEMENTATION, TaskKind.CODE_REVIEW, TaskKind.TEST_DESIGN}:
+            if norm_kind not in {TaskKind.IMPLEMENTATION, TaskKind.CODE_REVIEW}:
                 raise NoEligibleProviderError("unsupported Pi task kind")
             if norm_kind is TaskKind.CODE_REVIEW and request.author_provider in {None, Provider.OPENROUTER}:
                 raise NoEligibleProviderError("Pi review requires an independent author provider")
@@ -932,6 +932,8 @@ class LegionService:
                 raise InvalidInputError("privacy_ineligible: execution policy changed")
             if model not in (None, existing.model) or effort not in (None, existing.effort):
                 raise InvalidInputError("Pi must use the routed model and effort")
+            if existing.kind not in {TaskKind.IMPLEMENTATION, TaskKind.CODE_REVIEW}:
+                raise InvalidInputError("Unsupported Pi dispatch kind")
             if (mode == "review") != (existing.kind is TaskKind.CODE_REVIEW):
                 raise InvalidInputError("Pi worker mode does not match dispatch kind")
             if (
@@ -1025,12 +1027,19 @@ class LegionService:
         recorded_event_id: str | None = None
         recorded_outcome: Outcome | None = None
 
-        if worker_res.spawn_error is not None:
-            final_disp_state = DispatchState.FAILED
+        if worker_res.interrupted_signal is not None or worker_res.spawn_error is not None:
+            interrupted = worker_res.interrupted_signal is not None
+            final_disp_state = DispatchState.CANCELLED if interrupted else DispatchState.FAILED
+            outcome = Outcome.CANCELLED if interrupted else Outcome.ERROR
+            reason = (
+                f"worker interrupted by signal {worker_res.interrupted_signal}"
+                if interrupted
+                else f"worker spawn failed: {_sanitize_error_diagnostic(worker_res.spawn_error or '', 256)}"
+            )
             if claimed_disp.lease_id is not None:
                 cancelled = self._store.cancel_lease(
                     claimed_disp.lease_id,
-                    reason=f"worker spawn failed: {_sanitize_error_diagnostic(worker_res.spawn_error, 128)}",
+                    reason=reason[:128],
                     clock=self._clock,
                 )
                 lease_state = cancelled.state
@@ -1044,7 +1053,7 @@ class LegionService:
                     provider=claimed_disp.provider,
                     model=claimed_disp.model,
                     kind=claimed_disp.kind,
-                    outcome=Outcome.ERROR,
+                    outcome=outcome,
                     lease_id=claimed_disp.lease_id,
                     role=claimed_disp.role,
                     effort=claimed_disp.effort,
@@ -1056,11 +1065,11 @@ class LegionService:
                     total_tokens=u_total,
                     duration_sec=round(worker_res.duration_sec, 3),
                     cost_usd=u_cost,
-                    notes=f"worker spawn failed: {_sanitize_error_diagnostic(worker_res.spawn_error, 256)}",
+                    notes=reason,
                 )
             )
             recorded_event_id = rec.event_id
-            recorded_outcome = Outcome.ERROR
+            recorded_outcome = outcome
             if rec.lease_state is not None:
                 lease_state = rec.lease_state
         elif worker_res.timed_out:

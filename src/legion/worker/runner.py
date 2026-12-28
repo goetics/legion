@@ -1,22 +1,19 @@
 """Execute a worker in a guarded worktree or review the source repository."""
 
-import contextlib
 import json
 import math
 import os
 import shutil
 import subprocess
-import threading
-import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from legion.config import LegionConfig
-from legion.domain.errors import InvalidInputError, LegionError
+from legion.domain.errors import InvalidInputError
 from legion.domain.models import Privacy
-from legion.exec.runner import ExecRunResult, _reap_process_group
+from legion.exec.runner import ExecRunResult, run_subprocess
 from legion.worker import pi_policy
 from legion.worker.adapters import (
     WorkerCommandSpec,
@@ -53,6 +50,7 @@ class WorkerRunResult:
     recorded_event_id: str | None = None
     recorded_outcome: str | None = None
     diagnostics: dict[str, object] | None = None
+    interrupted_signal: int | None = None
 
 
 def _execute(
@@ -66,51 +64,21 @@ def _execute(
     heartbeat_interval_sec: float | None = None,
     on_heartbeat: Callable[[], None] | None = None,
 ) -> ExecRunResult:
-    start = time.monotonic()
-    stdin = spec.stdin_text.encode() if spec.stdin_text is not None else None
-    stop_heartbeat = threading.Event()
-    hb_thread: threading.Thread | None = None
-
     with stdout_log.open("wb") as stdout, stderr_log.open("wb") as stderr:
-        try:
-            proc = subprocess.Popen(
-                spec.argv,
-                executable=executable,
-                cwd=cwd,
-                env=spec.env if spec.provider == "pi" else {**os.environ, **spec.env},
-                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                stdout=stdout,
-                stderr=subprocess.DEVNULL if spec.provider == "pi" else stderr,
-                start_new_session=True,
-            )
-        except OSError as exc:
-            return ExecRunResult(None, False, None, time.monotonic() - start, spawn_error=str(exc))
-
-        if on_heartbeat is not None and heartbeat_interval_sec is not None and heartbeat_interval_sec > 0:
-            hb_cb = on_heartbeat
-            hb_iv = heartbeat_interval_sec
-
-            def _heartbeat_loop() -> None:
-                while not stop_heartbeat.wait(hb_iv):
-                    with contextlib.suppress(LegionError, OSError):
-                        hb_cb()
-
-            hb_thread = threading.Thread(target=_heartbeat_loop, name="legion-worker-hb", daemon=True)
-            hb_thread.start()
-
-        timed_out = False
-        with proc:
-            try:
-                proc.communicate(input=stdin, timeout=timeout_sec)
-            except subprocess.TimeoutExpired:
-                timed_out = True
-                _reap_process_group(proc, grace_sec=1.0)
-            finally:
-                stop_heartbeat.set()
-                if hb_thread is not None:
-                    hb_thread.join(timeout=1.0)
-                _reap_process_group(proc, grace_sec=1.0)
-    return ExecRunResult(proc.returncode, timed_out, None, time.monotonic() - start)
+        return run_subprocess(
+            spec.argv,
+            executable=executable,
+            cwd=cwd,
+            env=spec.env if spec.provider == "pi" else {**os.environ, **spec.env},
+            input_data=spec.stdin_text.encode() if spec.stdin_text is not None else None,
+            close_stdin=True,
+            stdout=stdout,
+            stderr=subprocess.DEVNULL if spec.provider == "pi" else stderr,
+            timeout_sec=timeout_sec,
+            kill_grace_sec=1.0,
+            heartbeat_interval_sec=heartbeat_interval_sec,
+            on_heartbeat=on_heartbeat,
+        )
 
 
 def run_worker(
@@ -254,7 +222,9 @@ def run_worker(
     parsed = parse_worker_output(provider, stdout_text)
     if provider == "pi" and diagnostics is None:
         diagnostics = parsed.diagnostics
-        if execution.timed_out:
+        if execution.interrupted_signal is not None:
+            diagnostics = {**(diagnostics or {}), "error": "cancelled"}
+        elif execution.timed_out:
             diagnostics = {
                 "error": "timeout",
                 "model": model,
@@ -305,4 +275,5 @@ def run_worker(
         check_result=check_result,
         usage=parsed.usage,
         diagnostics=diagnostics,
+        interrupted_signal=execution.interrupted_signal,
     )

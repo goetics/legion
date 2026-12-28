@@ -856,10 +856,24 @@ class CoordStore:
     @staticmethod
     def _prior_privacy(conn: sqlite3.Connection, request: RouteRequest) -> Privacy | None:
         rows = conn.execute(
-            "SELECT privacy FROM dispatches WHERE campaign_id=? AND task_id=?",
+            "SELECT privacy, provider FROM dispatches WHERE campaign_id=? AND task_id=?",
             (request.campaign_id, request.task_id),
         )
-        values = [Privacy(row["privacy"]) if row["privacy"] else Privacy.PRIVATE for row in rows]
+        values = []
+        for row in rows:
+            if row["privacy"] is not None:
+                values.append(Privacy(row["privacy"]))
+            elif row["provider"] == Provider.LOCAL:
+                values.append(Privacy.LOCAL_ONLY)
+            elif (
+                row["provider"] in {Provider.PRIME, Provider.OPENAI, Provider.GOOGLE}
+                and request.pi_model is None
+                and request.parent_dispatch_id is None
+            ):
+                # Historical legacy dispatches predate privacy. Preserve sensitivity routing.
+                continue
+            else:
+                values.append(Privacy.PRIVATE)
         return max(values, key=list(Privacy).index, default=None)
 
     def prior_privacy(self, request: RouteRequest) -> Privacy | None:
