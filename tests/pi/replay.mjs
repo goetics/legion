@@ -44,6 +44,7 @@ async function replay(responses, overrides = {}) {
     if (url.endsWith("/endpoints/zdr")) {
       assert.equal(init.headers?.Authorization, undefined);
       if (overrides.feedStatus) return new Response("{}", {status: overrides.feedStatus});
+      if (overrides.malformedFeed) return Response.json({data: [null]});
       return Response.json({data:[{
         tag: "decart/fp4", model_id: "z-ai/glm-5.3:free", safety_retention: overrides.unsafeAfter === bodies.length,
         supports_implicit_caching: false, status: 0, pricing: {prompt: "0", completion: "0"},
@@ -138,7 +139,7 @@ try {
     assert.equal(fs.existsSync("denied.txt"), false);
   }
   for (const changes of [
-    {feedStatus: 503}, {feedStatus: 302}, {endpoint: {pricing: {prompt: "0", completion: "0.01"}}},
+    {malformedFeed: true}, {feedStatus: 503}, {feedStatus: 302}, {endpoint: {pricing: {prompt: "0", completion: "0.01"}}},
     {endpoint: {pricing: {prompt: "0", completion: "0", request: "1"}}},
     {endpoint: {pricing: {prompt: "0"}}}, {endpoint: {supports_implicit_caching: true}},
   ]) {

@@ -1,5 +1,6 @@
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -40,6 +41,9 @@ def test_pi_auth(tmp_path, monkeypatch, provider, status, code, expected):
             "--credentials",
         ]
         assert options["cwd"] == tmp_path
+        assert options["env"] == {"HOME": str(Path.home()), "PATH": "/usr/bin:/bin"}
+        assert options["timeout"] == 10
+        assert options["stdin"] == subprocess.DEVNULL
         assert options["stdout"] == subprocess.PIPE
         assert options["stderr"] == subprocess.DEVNULL
         output = json.dumps({"status": status, "provider": provider, "credentials": "fixture-key"})

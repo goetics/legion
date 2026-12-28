@@ -88,10 +88,11 @@ def test_inheritance_before_discovery(tmp_path, monkeypatch):
             )
 
 
-def test_private_never_reads_credentials_without_zdr(tmp_path, monkeypatch):
+@pytest.mark.parametrize("rows", [[], [None], [42], ["bad"], None])
+def test_private_never_reads_credentials_without_zdr(tmp_path, monkeypatch, rows):
     from legion.config import LegionConfig
 
-    monkeypatch.setattr(pi_policy, "public_data", lambda _: [])
+    monkeypatch.setattr(pi_policy, "public_data", lambda _: rows)
     monkeypatch.setattr(pi_policy, "load_secret_env", lambda _: pytest.fail("credential access"))
     monkeypatch.setattr(pi_policy, "_git", lambda *_: b"")
     runner = tmp_path / "runner.mjs"
@@ -137,3 +138,29 @@ def test_previous_attempt_and_local_discovery_do_not_relax(tmp_path, monkeypatch
         )
     with pytest.raises(InvalidInputError, match="privacy_ineligible"):
         pi_policy.inspect_models(Privacy.LOCAL_ONLY)
+
+
+@pytest.mark.parametrize("rows", [[None], [42], ["bad"], None, {"data": []}])
+def test_malformed_zdr_stops_discovery_before_credentials(monkeypatch, rows):
+    monkeypatch.setattr(pi_policy, "public_data", lambda path: rows if path == "/endpoints/zdr" else [])
+    monkeypatch.setattr(pi_policy, "load_secret_env", lambda _: pytest.fail("credential access"))
+    with pytest.raises(InvalidInputError, match="capability discovery"):
+        pi_policy.inspect_models(Privacy.PRIVATE, policy=approval())
+
+
+def test_malformed_feed_blocks_auto_route_before_dispatch(tmp_path, monkeypatch):
+    monkeypatch.setattr(pi_policy, "public_data", lambda path: [None] if path == "/endpoints/zdr" else [])
+    monkeypatch.setattr(pi_policy, "load_secret_env", lambda _: pytest.fail("credential access"))
+    svc = LegionService(config=load_config(), state_dir=tmp_path, clock=SystemClock())
+    with pytest.raises(InvalidInputError, match="capability discovery"):
+        svc.route(
+            RouteRequest(
+                "p",
+                "t",
+                "a",
+                TaskKind.IMPLEMENTATION,
+                Sensitivity.NONSENSITIVE,
+                pi_model="auto",
+                privacy=Privacy.PUBLIC,
+            )
+        )

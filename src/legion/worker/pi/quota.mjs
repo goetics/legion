@@ -62,7 +62,7 @@ async function verifyPrivateEndpoint(options, send, signal) {
   });
   if (!response.ok) return false;
   const {data} = await response.json();
-  return Array.isArray(data) && data.some(row =>
+  return Array.isArray(data) && data.every(row => row && typeof row === "object" && !Array.isArray(row)) && data.some(row =>
     row.model_id === model.id && row.tag === model.tag && row.status === 0 &&
     row.safety_retention === false && row.supports_implicit_caching === false &&
     Number.isSafeInteger(row.context_length) && row.context_length >= model.context &&

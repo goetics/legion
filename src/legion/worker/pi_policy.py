@@ -77,7 +77,7 @@ def fetch_endpoint(model: PiModel) -> dict[str, Any]:
     data = public_data(f"/models/{model.id}/endpoints")
     if data["id"] != model.id:
         return {}
-    return next((e for e in data["endpoints"] if e["tag"] == model.tag), {})
+    return next((e for e in _records(data["endpoints"]) if e["tag"] == model.tag), {})
 
 
 def zero_price(pricing: object) -> bool:
@@ -113,14 +113,24 @@ def approved(model: PiModel, policy: dict[str, Any]) -> bool:
     )
 
 
-def strict_zdr(model: PiModel, rows: list[dict[str, Any]]) -> bool:
+def _records(data: object) -> list[dict[str, Any]]:
+    if not isinstance(data, list) or not all(isinstance(row, dict) for row in data):
+        raise ValueError("Malformed OpenRouter record list")
+    return data
+
+
+def strict_zdr(model: PiModel, rows: object) -> bool:
+    try:
+        records = _records(rows)
+    except ValueError:
+        return False
     return any(
         row.get("model_id") == model.id
         and row.get("tag") == model.tag
         and row.get("safety_retention") is False
         and row.get("supports_implicit_caching") is False
         and eligibility(model, row, Privacy.PUBLIC) is None
-        for row in rows
+        for row in records
     )
 
 
@@ -158,8 +168,8 @@ def inspect_models(
     if privacy in {Privacy.LOCAL_ONLY, Privacy.RESTRICTED}:
         raise InvalidInputError("privacy_ineligible: external discovery disabled")
     try:
-        catalog = public_data("/models")
-        zdr = public_data("/endpoints/zdr")
+        catalog = _records(public_data("/models"))
+        zdr = _records(public_data("/endpoints/zdr"))
         by_id = {m["id"]: m for m in catalog}
         results = []
         for model in MODELS:
@@ -202,7 +212,7 @@ def inspect_models(
                     "reason": reason,
                 }
             )
-    except (OSError, KeyError, TypeError, ValueError) as exc:
+    except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
         raise InvalidInputError("OpenRouter capability discovery unavailable") from exc
     return results
 
@@ -295,7 +305,7 @@ def prepare(
         error = eligibility(model, fetch_endpoint(model), Privacy.PUBLIC)
     except OSError as exc:
         return {}, "rate_limited" if str(exc) == "rate_limited" else "catalog_unavailable"
-    except (KeyError, TypeError, ValueError):
+    except (KeyError, TypeError, ValueError, AttributeError):
         return {}, "catalog_unavailable"
     if error:
         return {}, error
