@@ -18,6 +18,7 @@ const calls = [
   { name: "read", arguments: { path: "a.py" } },
   { name: "edit", arguments: { path: "a.py", old: "x = 1", new: "x = 2" } },
 ];
+if (options.candidate) calls.splice(1);
 const stats = await run(options, async (url, init) => {
   if (options.model.provider === "groq") {
     if (url === "https://api.groq.com/openai/v1/models") {
@@ -32,7 +33,7 @@ const stats = await run(options, async (url, init) => {
       throw Error("invalid Groq request");
     }
   }
-  if (url.endsWith("/key")) return Response.json({data: {}});
+  if (url.endsWith("/key")) return Response.json({data: {free_model_daily_requests: {remaining: 1000}}});
   if (url.endsWith("/endpoints/zdr")) {
     if (init.headers?.Authorization || init.body) throw Error("metadata disclosure");
     return Response.json({data: [{
@@ -57,9 +58,19 @@ const stats = await run(options, async (url, init) => {
       body.provider.allow_fallbacks !== false || body.provider.only[0] !== options.model.tag)) {
     throw Error("privacy policy failed");
   }
+  if (options.taskId === "limited") {
+    return new Response(JSON.stringify({error: {code: 429, message: "fixture-only"}}),
+      {status: 429, headers: {"retry-after": "5"}});
+  }
   const call = calls.shift();
+  const review = {
+    verdict: "APPROVE", limitations: "One assignment only.",
+    evidence: [{path: "a.py", line: 1, observation: "The value is initialized to one."}], findings: [],
+  };
+  if (options.taskId === "invalid") review.evidence = [];
+  const content = options.candidate ? JSON.stringify(review) : "Fixed.";
   const delta = call ? {tool_calls: [{index: 0, id: call.name, type: "function",
-    function: {name: call.name, arguments: JSON.stringify(call.arguments)}}]} : {content: "Fixed."};
+    function: {name: call.name, arguments: JSON.stringify(call.arguments)}}]} : {content};
   const response = {
     id: "fixture", created: 1, model: options.model.id,
     choices: [{ index: 0, delta, finish_reason: call ? "tool_calls" : "stop" }],

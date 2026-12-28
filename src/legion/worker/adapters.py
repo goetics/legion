@@ -70,7 +70,7 @@ def build_worker_command(
         selected = resolve_model(model or "")
         if selected.effort != effort:
             raise InvalidInputError("Invalid Pi effort")
-        argv = ["node", "--no-warnings", "--max-old-space-size=512", str(RUNNER)]
+        argv = ["node", "--no-global-search-paths", "--no-warnings", "--max-old-space-size=512", str(RUNNER)]
         stdin_text = prompt
     elif provider == "prime":
         if mode != "implement":

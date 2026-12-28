@@ -70,7 +70,7 @@ def route(state, *extra):
     )
 
 
-def test_explicit_dispatch_only(tmp_path, capsys):
+def test_explicit_dispatch_only(tmp_path, capsys, pi_catalog):
     assert route(tmp_path) == 3
     assert "privacy_ineligible" in capsys.readouterr().out
     assert route(tmp_path, "--privacy", "public") == 0
@@ -139,7 +139,7 @@ def test_no_bare_pi(tmp_path):
     )
 
 
-def test_guarded_execution(tmp_path, monkeypatch, capsys):
+def test_guarded_execution(tmp_path, monkeypatch, capsys, pi_catalog):
     from legion.worker import pi_policy
 
     repo = tmp_path / "repo"
@@ -156,7 +156,13 @@ def test_guarded_execution(tmp_path, monkeypatch, capsys):
     assert route(state, "--privacy", "public") == 0
     dispatch = json.loads(capsys.readouterr().out)["dispatch_id"]
     monkeypatch.setattr(pi_policy, "fetch_endpoint", lambda model: endpoint())
-    monkeypatch.setattr(pi_policy, "RUNNER", tmp_path / "absent.mjs")
+    original = pi_policy.prepare
+
+    def missing_after_route(**kwargs):
+        monkeypatch.setattr(pi_policy, "RUNNER", tmp_path / "absent.mjs")
+        return original(**kwargs)
+
+    monkeypatch.setattr(pi_policy, "prepare", missing_after_route)
     monkeypatch.setenv("OPENROUTER_API_KEY", "fixture-key")
     assert (
         main(
@@ -188,6 +194,8 @@ def test_guarded_execution(tmp_path, monkeypatch, capsys):
     )
     result = json.loads(capsys.readouterr().out)
     assert result["diagnostics"]["error"] == "missing_sdk"
+    assert result["diagnostics"]["preflight"]
+    assert result["recorded_event_id"] is None
     assert not result["check_result"]["ok"]
     assert (repo / "a.py").read_text() == "x = 1\n"
     assert "fixture-key" not in Path(result["stdout_log"]).read_text()

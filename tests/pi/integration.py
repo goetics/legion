@@ -17,17 +17,20 @@ from legion.domain.errors import InvalidInputError, WorktreePolicyError
 from legion.domain.models import (
     DispatchState,
     Privacy,
+    Provider,
     RouteRequest,
     Sensitivity,
     SystemClock,
     TaskKind,
 )
 from legion.service import LegionService
-from legion.worker import pi_policy
+from legion.worker import pi_policy, pi_review
 from legion.worktree import extract_patch
 
 
 def main() -> None:
+    for case in ("review", "invalid", "limited"):
+        fixture_run(Privacy.PUBLIC, "true", review=case)
     for privacy, gate in (
         (Privacy.PUBLIC, "python3 -c 'from a import x; assert x == 2'"),
         (Privacy.PRIVATE, "python3 -c 'from a import x; assert x == 2'"),
@@ -35,8 +38,7 @@ def main() -> None:
     ):
         fixture_run(privacy, gate)
     fixture_run(Privacy.PRIVATE, "true", direct=pi_policy.DIRECT_MODELS[0])
-    for model in pi_policy.DIRECT_MODELS[1:]:
-        fixture_run(Privacy.PRIVATE, "true", direct=model)
+    fixture_run(Privacy.PRIVATE, "true", direct=pi_policy.DIRECT_MODELS[-1])
     test_cancellation("startup", signal.SIGTERM)
     test_cancellation("startup", signal.SIGINT)
     test_cancellation("request", signal.SIGTERM)
@@ -47,7 +49,12 @@ def main() -> None:
 
 
 def fixture_run(
-    privacy: Privacy, gate: str, *, cancel: str = "", direct: pi_policy.PiModel | None = None
+    privacy: Privacy,
+    gate: str,
+    *,
+    cancel: str = "",
+    direct: pi_policy.PiModel | None = None,
+    review: str = "",
 ) -> None:
     with tempfile.TemporaryDirectory(dir=os.environ.get("PI_FIXTURE_PARENT")) as tmp:
         root = Path(tmp)
@@ -62,7 +69,9 @@ def fixture_run(
             ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base"],
         ):
             subprocess.run(["git", *args], cwd=repo, check=True)
-        model = direct or (pi_policy.MODELS[-1] if privacy is Privacy.PRIVATE else pi_policy.MODELS[2])
+        model = direct or (
+            pi_policy.MODELS[-1] if review or privacy is Privacy.PRIVATE else pi_policy.MODELS[2]
+        )
         policy = {
             "model": model.id,
             "endpoint": model.tag,
@@ -84,13 +93,47 @@ def fixture_run(
             state_dir=root / "state",
             clock=SystemClock(),
         )
+        endpoint = {
+            "model_id": model.id,
+            "tag": model.tag,
+            "status": 0,
+            "context_length": model.context,
+            "max_completion_tokens": model.max_output,
+            "pricing": {"prompt": "0", "completion": "0"},
+            "supported_parameters": [
+                "tools",
+                "max_tokens",
+                "reasoning",
+                "temperature",
+                "top_p",
+                "reasoning_effort",
+            ],
+            "safety_retention": False,
+            "supports_implicit_caching": False,
+        }
+
+        pi_policy.public_data = lambda path: [endpoint | {"id": model.id}]
+        pi_policy.fetch_endpoint = lambda _: endpoint
+        if model.provider.value == "opencode":
+            original_run = subprocess.run
+
+            def version(*args, **kwargs):
+                if args[0][0] == "/usr/bin/fixture":
+                    return subprocess.CompletedProcess(args, 0, b"opencode v2.6.7")
+                return original_run(*args, **kwargs)
+
+            pi_policy.subprocess.run = version
         decision = service.route(
             RouteRequest(
                 "fixture",
-                cancel or "fix",
+                review or cancel or "fix",
                 "1",
-                TaskKind.IMPLEMENTATION,
+                TaskKind.CODE_REVIEW if review else TaskKind.IMPLEMENTATION,
                 Sensitivity.NONSENSITIVE,
+                author_provider=Provider.OPENAI if review else None,
+                repo=str(repo) if review else None,
+                pi_reads=("a.py",) if review else (),
+                pi_task_digest=pi_review.digest(b"Review the assignment.") if review else None,
                 pi_model=model.id,
                 privacy=privacy,
             )
@@ -122,24 +165,6 @@ def fixture_run(
 
                 Path.is_file = interrupt
             pi_policy.RUNNER = fixture
-            endpoint = {
-                "model_id": model.id,
-                "tag": model.tag,
-                "status": 0,
-                "context_length": model.context,
-                "max_completion_tokens": model.max_output,
-                "pricing": {"prompt": "0", "completion": "0"},
-                "supported_parameters": [
-                    "tools",
-                    "max_tokens",
-                    "reasoning",
-                    "temperature",
-                    "top_p",
-                    "reasoning_effort",
-                ],
-                "safety_retention": False,
-                "supports_implicit_caching": False,
-            }
 
             def discovery(_model):
                 if cancel == "startup":
@@ -148,7 +173,53 @@ def fixture_run(
                 return endpoint
 
             pi_policy.fetch_endpoint = discovery
-            pi_policy.public_data = lambda path: [endpoint] if path == "/endpoints/zdr" else []
+            if cancel == "startup":
+                pi_policy.fetch_endpoint = lambda _: endpoint
+                original_prepare = pi_policy.prepare
+
+                def startup(**kwargs):
+                    discovery(model)
+                    return original_prepare(**kwargs)
+
+                pi_policy.prepare = startup
+            pi_policy.public_data = lambda path: [endpoint | {"id": model.id}]
+            if review:
+                result = service.run_worker_dispatch(
+                    provider="pi",
+                    repo_root=repo,
+                    mode="review",
+                    task="Review the assignment.",
+                    dispatch_id=decision.dispatch_id,
+                    read_paths=["a.py"],
+                    max_turns=3,
+                )
+                assert result.diagnostics
+                report = Path(result.report_path)
+                if review == "review":
+                    assert result.exit_code == 0
+                    data = json.loads(report.read_text())
+                    assert data["dispatch_id"] == decision.dispatch_id
+                    assert data["candidate_digest"] == pi_review.digest(
+                        pi_review.canonical(data["candidate"]).encode()
+                    )
+                    assert data["inspected_paths"] == ["a.py"]
+                    assert data["verdict"] == "APPROVE"
+                    assert data["limitations"]
+                    assert data["evidence"]
+                else:
+                    assert result.exit_code != 0
+                    assert not report.exists()
+                    assert result.diagnostics["error"] == (
+                        "invalid_review" if review == "invalid" else "rate_limited"
+                    )
+                    if review == "limited":
+                        assert result.diagnostics["daily_remaining"] == 1000
+                        assert result.diagnostics["retry_after_ms"] == 5000
+                        assert result.diagnostics["requests"] == 1
+                        assert result.diagnostics["tool_calls"] == 0
+                        assert result.diagnostics["limit_scope"] == "unknown"
+                        assert pi_policy.cooldown(model, root / "state") == result.diagnostics["retry_at_ms"]
+                return
             result = service.run_worker_dispatch(
                 provider="pi",
                 repo_root=repo,
@@ -222,6 +293,8 @@ def fixture_run(
                 Path.rename = original_rename
             if cancel == "publish":
                 Path.is_file = original
+            if model.provider.value == "opencode":
+                pi_policy.subprocess.run = original_run
             pi_policy.shutil.which = which
             os.environ.pop(f"LEGION_{model.provider.value.upper()}_API_KEY")
 

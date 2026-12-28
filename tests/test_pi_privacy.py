@@ -82,6 +82,7 @@ def test_inheritance_before_discovery(tmp_path, monkeypatch):
                     TaskKind.IMPLEMENTATION,
                     Sensitivity.NONSENSITIVE,
                     pi_model="auto",
+                    pi_roles=(GLM.role,),
                     privacy=Privacy.PUBLIC,
                     **constraints,
                 )
@@ -133,6 +134,7 @@ def test_previous_attempt_and_local_discovery_do_not_relax(tmp_path, monkeypatch
                 TaskKind.IMPLEMENTATION,
                 Sensitivity.NONSENSITIVE,
                 pi_model="auto",
+                pi_roles=(GLM.role,),
                 privacy=Privacy.PUBLIC,
             )
         )
@@ -161,6 +163,7 @@ def test_malformed_feed_blocks_auto_route_before_dispatch(tmp_path, monkeypatch)
                 TaskKind.IMPLEMENTATION,
                 Sensitivity.NONSENSITIVE,
                 pi_model="auto",
+                pi_roles=(GLM.role,),
                 privacy=Privacy.PUBLIC,
             )
         )

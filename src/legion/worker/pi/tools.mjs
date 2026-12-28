@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 
 const limit = 32768;
@@ -78,11 +78,19 @@ function edit(file, old, value) {
   });
 }
 
+function boundRead(options, path) {
+  const content = read(path);
+  if (options.candidate && createHash("sha256").update(content).digest("hex") !== options.candidate.files[path]?.sha256) {
+    throw Error("candidate_mismatch");
+  }
+  return content;
+}
+
 export function instructions(options) {
   const included = new Set();
   const blocks = [];
   for (const file of options.instructions) {
-    const content = read(file).trim();
+    const content = boundRead(options, file).trim();
     if (content && !included.has(content) && !options.task.includes(content)) {
       blocks.push(file + "\n" + content);
       included.add(content);
@@ -130,8 +138,9 @@ export function tools(options, stats) {
   if (readable.size) {
     list.push(tool("read", "Read a listed file.", ["path"], ({ path }) => {
       if (!readable.has(path)) throw Error();
-      const content = read(path);
+      const content = boundRead(options, path);
       loaded.add(path);
+      if (options.candidate) stats.inspected = [...loaded].sort();
       return content;
     }));
   }

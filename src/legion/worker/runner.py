@@ -5,6 +5,7 @@ import math
 import os
 import shutil
 import subprocess
+import time
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -14,7 +15,7 @@ from legion.config import LegionConfig
 from legion.domain.errors import InvalidInputError
 from legion.domain.models import Privacy
 from legion.exec.runner import Cancellation, ExecRunResult, StartupInterruptedError, run_subprocess
-from legion.worker import pi_policy
+from legion.worker import pi_policy, pi_review, pi_runtime
 from legion.worker.adapters import (
     WorkerCommandSpec,
     WorkerMode,
@@ -94,6 +95,9 @@ def run_worker(
     read_paths: Sequence[str] = (),
     pi_config: LegionConfig | None = None,
     pi_task_id: str | None = None,
+    pi_binding: dict[str, object] | None = None,
+    pi_dispatch_id: str | None = None,
+    pi_claim: Callable[[], None] | None = None,
     pi_privacy: Privacy = Privacy.PRIVATE,
     locked_test_paths: Sequence[str] = (),
     model: str | None = None,
@@ -110,6 +114,7 @@ def run_worker(
     on_heartbeat: Callable[[], None] | None = None,
     cancellation: Cancellation | None = None,
 ) -> WorkerRunResult:
+    started = time.monotonic()
     markers = ("LEGION_WORKER_ACTIVE", "GEMINI_CODEX_WORKER", "LEGION_AGY_WORKER")
     if any(os.environ.get(key) == "1" for key in markers):
         raise InvalidInputError("Nested worker execution refused")
@@ -118,14 +123,18 @@ def run_worker(
     if max_turns < 1:
         raise InvalidInputError("max_turns must be at least 1")
     if provider == "pi":
-        if pi_config is None or not pi_task_id:
+        if pi_config is None or not pi_task_id or not pi_dispatch_id or not pi_binding or not pi_claim:
             raise InvalidInputError("Pi requires a routed dispatch")
         if allow_symlinks or allow_submodules or max_turns > 30:
             raise InvalidInputError("Invalid Pi execution limits")
         timeout_sec = timeout_sec or 300
+        prompt_suffix = pi_review.review_prompt(pi_binding, pi_dispatch_id) if mode == "review" else ""
+    else:
+        prompt_suffix = ""
     prompt = build_worker_prompt(
         task, mode=mode, owned_paths=owned_paths, locked_test_paths=locked_test_paths
     )
+    prompt += prompt_suffix
     if job_id is None:
         job_id = uuid.uuid4().hex
     if validate_repo_rel_path(job_id) != job_id or "/" in job_id:
@@ -145,7 +154,7 @@ def run_worker(
         max_turns=max_turns,
         timeout_sec=timeout_sec,
     )
-    executable = shutil.which(spec.argv[0])
+    executable = pi_runtime.executable("node", repo_root) if provider == "pi" else shutil.which(spec.argv[0])
     if executable is None:
         raise InvalidInputError(f"Worker executable not found on PATH: {spec.argv[0]}")
     # Pin the validated binary across the cwd change and prevent fallback to another PATH entry.
@@ -183,7 +192,7 @@ def run_worker(
     stderr_log = logs / "stderr.log"
     diagnostics: dict[str, object] | None = None
     if provider == "pi":
-        if pi_config is None:
+        if pi_config is None or not pi_binding or not pi_dispatch_id or not pi_claim or timeout_sec is None:
             raise InvalidInputError("Missing Pi configuration")
         spec = replace(spec, env={"PATH": "/usr/bin:/bin", "HOME": str(job_dir), "LEGION_WORKER_ACTIVE": "1"})
         if cancellation is None:
@@ -208,8 +217,15 @@ def run_worker(
                 )
         except StartupInterruptedError:
             error = "cancelled"
+        if not error:
+            timeout_sec -= time.monotonic() - started
+            if timeout_sec <= 0:
+                error = "timeout"
         if error:
+            if error == "cancelled":
+                pi_claim()
             diagnostics = {
+                "preflight": error != "cancelled",
                 "error": error,
                 "model": model,
                 "provider": pi_policy.resolve_model(model or "").provider,
@@ -217,6 +233,11 @@ def run_worker(
             }
         else:
             options["report"] = str(job_dir / "pending-report.txt")
+            options["dispatchId"] = pi_dispatch_id
+            options["deadline"] = time.time_ns() // 1_000_000 + int(timeout_sec * 1000)
+            if mode == "review":
+                options["candidate"] = pi_binding["candidate"]
+            pi_claim()
             spec = replace(spec, stdin_text=json.dumps(options))
     if diagnostics is not None:
         stdout_log.write_text("")
@@ -251,6 +272,30 @@ def run_worker(
             }
         elif not diagnostics or (not diagnostics.get("error") and not staged.is_file()):
             diagnostics = {"error": "invalid_result"}
+        if not diagnostics.get("error") and execution.exit_code == 0:
+            if (
+                not pi_binding
+                or not pi_dispatch_id
+                or not parsed.usage
+                or (
+                    diagnostics.get("model") != pi_binding["model"]
+                    or diagnostics.get("provider") != pi_binding["provider"]
+                    or diagnostics.get("endpoint") != pi_binding["endpoint"]
+                    or diagnostics.get("dispatch_id") != pi_dispatch_id
+                    or parsed.usage.cost_usd != 0
+                    or not parsed.usage.input_tokens
+                    or not parsed.usage.output_tokens
+                )
+            ):
+                diagnostics["error"] = "invalid_result"
+            elif mode == "review":
+                try:
+                    if pi_review.inputs(cwd, read_paths, review=True) != pi_binding["candidate"]:
+                        diagnostics["error"] = "candidate_changed"
+                    else:
+                        pi_review.validate_report(staged, pi_binding, pi_dispatch_id, diagnostics)
+                except (ValueError, TypeError, OSError, InvalidInputError, KeyError, RecursionError):
+                    diagnostics["error"] = "invalid_review"
         if diagnostics.get("error") and execution.exit_code == 0:
             execution = replace(execution, exit_code=1)
     if parsed.usage is not None:
@@ -307,7 +352,11 @@ def finalize_worker(result: WorkerRunResult, cancellation: Cancellation) -> Work
         approved = (
             result.exit_code == 0 and not error and (result.check_result is None or result.check_result.ok)
         )
-        if (approved or error == "task_conflict") and staged.is_file() and cancellation.signum is None:
+        if (
+            (approved or (result.mode == "implement" and error == "task_conflict"))
+            and staged.is_file()
+            and cancellation.signum is None
+        ):
             staged.rename(report)
             published = True
     sig = cancellation.signum

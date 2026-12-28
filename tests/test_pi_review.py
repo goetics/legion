@@ -43,7 +43,7 @@ def service(state):
     return LegionService(config=LegionConfig(), state_dir=state, clock=SystemClock())
 
 
-def test_pi_dispatch_kind_and_independent_review(tmp_path):
+def test_pi_dispatch_kind_and_independent_review(tmp_path, pi_catalog):
     svc = service(tmp_path)
     with pytest.raises(NoEligibleProviderError, match="unsupported Pi task kind"):
         svc.route(request(TaskKind.TEST_DESIGN))
@@ -76,9 +76,27 @@ def test_pi_dispatch_kind_and_independent_review(tmp_path):
 
 
 @pytest.mark.parametrize("author", [None, Provider.OPENROUTER])
-def test_review_receipt_requires_independent_author(tmp_path, author):
+def test_review_receipt_requires_independent_author(tmp_path, author, pi_catalog):
     svc = service(tmp_path)
-    decision = svc.route(request(TaskKind.CODE_REVIEW, author=Provider.PRIME))
+    from dataclasses import replace
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "a.py").write_text("x = 1\n")
+    for cmd in (
+        ["init", "-q"],
+        ["add", "."],
+        ["-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "base"],
+    ):
+        subprocess.run(["git", *cmd], cwd=repo, check=True)
+    decision = svc.route(
+        replace(
+            request(TaskKind.CODE_REVIEW, author=Provider.PRIME, model=pi_policy.MODELS[-1].id),
+            repo=str(repo),
+            pi_reads=("a.py",),
+            pi_task_digest=pi_policy.pi_review.digest(b"Review"),
+        )
+    )
     assert svc.get_dispatch(dispatch_id=decision.dispatch_id).author_provider == Provider.PRIME
     with sqlite3.connect(tmp_path / "state/coord.sqlite3") as db:
         db.execute(
@@ -86,7 +104,12 @@ def test_review_receipt_requires_independent_author(tmp_path, author):
         )
     with pytest.raises(ExecPolicyError, match="independent"):
         svc.run_worker_dispatch(
-            dispatch_id=decision.dispatch_id, repo_root=tmp_path, provider="pi", mode="review", task="Review"
+            dispatch_id=decision.dispatch_id,
+            repo_root=repo,
+            provider="pi",
+            mode="review",
+            task="Review",
+            read_paths=["a.py"],
         )
     assert svc.get_dispatch(dispatch_id=decision.dispatch_id).state == DispatchState.PENDING
 

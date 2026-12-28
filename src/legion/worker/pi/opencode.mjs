@@ -113,7 +113,7 @@ export async function runOpenCode(options, stats, quota, execute = invoke) {
     method: "UTF-8 bytes / 4, rounded up, excluding OpenCode additions",
     first: Math.ceil(Buffer.byteLength(input) / 4),
   };
-  const reservation = quota.reserve();
+  const reservation = quota.reserve(0, options);
   let text;
   try {
     stats.requests++;
@@ -121,7 +121,7 @@ export async function runOpenCode(options, stats, quota, execute = invoke) {
   } catch (error) {
     if (error.message === "rate_limited") {
       stats.rate_limits++;
-      quota.release(reservation, 60000);
+      stats.retry_at_ms = quota.release(reservation, 60000, null, 429, "unknown");
     }
     throw error;
   } finally {

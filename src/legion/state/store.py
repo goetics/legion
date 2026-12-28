@@ -57,6 +57,7 @@ def compute_request_fingerprint(
             "req_wk_bps": req_wk_bps,
             "allow_prime": request.allow_prime,
             "pi_model": request.pi_model,
+            **({"pi_binding": request.pi_binding} if request.pi_binding else {}),
             "privacy": request.privacy,
             "parent": request.parent_dispatch_id,
             "repo": request.repo,
@@ -235,6 +236,7 @@ class CoordStore:
                 for col_name, col_type in (
                     ("privacy", "TEXT"),
                     ("author_provider", "TEXT"),
+                    ("pi_binding", "TEXT"),
                     ("repo", "TEXT"),
                     ("input_tokens", "INTEGER"),
                     ("cached_input_tokens", "INTEGER"),
@@ -836,6 +838,7 @@ class CoordStore:
             privacy=Privacy(row["privacy"]) if row["privacy"] else None,
             repo=row["repo"],
             author_provider=Provider(row["author_provider"]) if row["author_provider"] else None,
+            pi_binding=row["pi_binding"],
             model=str(row["model"]),
             harness_alias=str(row["harness_alias"]),
             role=str(row["role"]),
@@ -892,6 +895,65 @@ class CoordStore:
         ):
             raise InvalidInputError("Privacy changed during dispatch admission")
 
+    @staticmethod
+    def _check_pi_budget(
+        conn: sqlite3.Connection, campaign: str, task: str, binding: str | None, current: str | None = None
+    ) -> None:
+        """Serialize retries by original task, including legacy and other-provider runs."""
+        rows = conn.execute(
+            "SELECT dispatch_id, state, pi_binding, finished_at_utc FROM dispatches "
+            "WHERE campaign_id=? AND task_id=? ORDER BY created_at_utc, rowid",
+            (campaign, task),
+        ).fetchall()
+        prior = [row for row in rows if row["dispatch_id"] != current]
+        if len(prior) >= 3:
+            raise ExecPolicyError("Pi attempt budget exhausted")
+        if any(row["state"] in {DispatchState.RUNNING, DispatchState.PENDING} for row in prior):
+            raise ExecPolicyError("Prior dispatch unresolved")
+        if any(row["state"] != DispatchState.FAILED or not row["finished_at_utc"] for row in prior):
+            raise ExecPolicyError("Prior outcome requires reconciliation")
+        if not binding or any(not row["pi_binding"] for row in prior):
+            raise ExecPolicyError("Missing Pi retry evidence")
+        grant = json.loads(binding)
+        ids = [row["dispatch_id"] for row in prior]
+        if grant["retry_of"] != (ids[-1] if ids else None):
+            raise ExecPolicyError("Retry requires the previous failed dispatch ID")
+        for row in prior:
+            previous = json.loads(row["pi_binding"])
+            for field in (
+                "kind",
+                "tier",
+                "author",
+                "author_model",
+                "repo",
+                "privacy",
+                "digest",
+                "task",
+                "excerpts",
+            ):
+                if previous[field] != grant[field]:
+                    raise ExecPolicyError("Pi retry changed the approved assignment")
+        pivot = grant["pivot"]
+        if len(prior) == 2:
+            expected = {
+                "campaign": campaign,
+                "task": task,
+                "prior": ids,
+                "candidate": grant["digest"],
+                "role": grant["role"],
+                "approved_by": "legion_architect",
+            }
+            if (
+                not isinstance(pivot, dict)
+                or pivot.keys() != expected.keys() | {"adr"}
+                or any(pivot[key] != value for key, value in expected.items())
+                or not isinstance(pivot["adr"], str)
+                or not pivot["adr"].strip()
+            ):
+                raise ExecPolicyError("Two strikes: architect-approved pivot required")
+        elif pivot is not None:
+            raise ExecPolicyError("Pivot approval only applies after two strikes")
+
     def admit_non_metered_dispatch(
         self,
         *,
@@ -933,6 +995,8 @@ class CoordStore:
                     f"existing state={disp.state.value}"
                 )
 
+            if request.pi_model:
+                self._check_pi_budget(conn, request.campaign_id, request.task_id, request.pi_binding)
             dispatch_id = f"disp_{uuid.uuid4().hex[:16]}"
             now_str = format_utc(clock.now_utc())
             conn.execute(
@@ -962,6 +1026,11 @@ class CoordStore:
                     request.author_provider,
                 ),
             )
+            if request.pi_binding:
+                conn.execute(
+                    "UPDATE dispatches SET pi_binding=? WHERE dispatch_id=?",
+                    (request.pi_binding, dispatch_id),
+                )
             return dispatch_id, False
 
     def _select_dispatch_row(
@@ -1010,6 +1079,7 @@ class CoordStore:
         lease_id: str | None = None,
         cmd_basename: str,
         allowed_binaries: tuple[str, ...],
+        expected: DispatchRecord | None = None,
         now_utc: datetime,
     ) -> tuple[DispatchRecord, LeaseRecord | None]:
         """Atomically validate state, lease, and binary policy, then mark dispatch RUNNING."""
@@ -1018,12 +1088,16 @@ class CoordStore:
             row = self._select_dispatch_row(conn, dispatch_id=dispatch_id, lease_id=lease_id)
             disp = self._row_to_dispatch(row)
 
+            if expected is not None and disp != expected:
+                raise ExecPolicyError("Dispatch changed during preflight")
             if (
                 disp.provider in PI_PROVIDERS
                 and disp.kind is TaskKind.CODE_REVIEW
                 and disp.author_provider in {None, disp.provider}
             ):
                 raise ExecPolicyError("Pi review requires a recorded independent author provider")
+            if disp.provider in PI_PROVIDERS:
+                self._check_pi_budget(conn, disp.campaign_id, disp.task_id, disp.pi_binding, disp.dispatch_id)
             if disp.state is not DispatchState.PENDING:
                 raise ExecPolicyError(
                     f"Dispatch {disp.dispatch_id!r} cannot be executed in state {disp.state.value!r}"

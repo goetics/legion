@@ -12,8 +12,15 @@ from legion.worker import pi_policy
 
 
 @pytest.mark.parametrize("model", pi_policy.DIRECT_MODELS)
-def test_direct_route_is_bound_to_one_account(model, tmp_path, monkeypatch):
-    monkeypatch.setattr(pi_policy.shutil, "which", lambda name: "/usr/bin/fixture")
+def test_direct_route_is_bound_to_one_account(model, tmp_path, monkeypatch, pi_catalog):
+    monkeypatch.setattr(
+        pi_policy.shutil, "which", lambda name: "/usr/bin/fixture" if name == "opencode" else "/usr/bin/node"
+    )
+    monkeypatch.setattr(
+        pi_policy.subprocess,
+        "run",
+        lambda *args, **kwargs: type("Version", (), {"stdout": b"opencode v2.6.7"})(),
+    )
     monkeypatch.setattr(pi_policy, "public_data", lambda _: pytest.fail("unexpected discovery"))
     monkeypatch.setattr(pi_policy, "load_secret_env", lambda _: pytest.fail("unexpected credentials"))
     policy = {
@@ -59,6 +66,10 @@ def test_direct_route_is_bound_to_one_account(model, tmp_path, monkeypatch):
     with pytest.raises(NoEligibleProviderError, match="no_free_endpoint"):
         service({}).route(request(privacy=Privacy.PUBLIC))
     svc = service(policy)
+    if model.role == "legion_opencode_deepseek":
+        with pytest.raises(NoEligibleProviderError, match="banlist_conflict"):
+            svc.route(request())
+        return
     decision = svc.route(request())
     assert decision.selected
     assert decision.selected.provider == model.provider

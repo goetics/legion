@@ -67,8 +67,9 @@ try {
     [new Response("{}", {status: 401}), "authentication"],
     [Response.json({data: {free_model_daily_requests: {remaining: 0}}}), "daily_quota"],
     [Response.json({}), "quota_unavailable"],
+    [Response.json({data: {}}), "quota_unavailable"],
   ]) {
-    const result = await replay([], {account});
+    const result = await replay([], {account, db: "preflight.db"});
     assert.equal(result.stats.error, error);
     assert.equal(result.stats.requests, 0);
     assert.equal(result.bodies.length, 0);
@@ -189,6 +190,8 @@ try {
     [stream({content: "fixture-only"}), "credential_in_output"],
     [stream({content: "x"}, null), "incomplete_stream"],
     [stream({content: "x"}, "stop", {usage: null}), "missing_usage"],
+    [stream({content: "x"}, "stop", {usage: {prompt_tokens: 1, completion_tokens: 1, total_tokens: 2}}), "missing_usage"],
+    [new Response((await done().text()).split("data: [DONE]")[0], {headers: {"content-type": "text/event-stream"}}), "incomplete_stream"],
     [stream({refusal: "no"}), "refusal"],
     [stream({ content: "x" }, "stop", {usage: {cost: 1}}), "unexpected_charge"],
     [new Response("{}", {status: 401}), "authentication"],
@@ -215,13 +218,14 @@ try {
   assert.equal(retry.stats.retries, 1);
   assert.deepEqual(retry.bodies[0], retry.bodies[1]);
   assert.deepEqual(retry.bodies[0].tools.map(t => t.function.name), ["read"]);
-  const rate = await replay([new Response("{}", {status: 429, headers: {"retry-after": "30"}})], review);
+  const rateOptions = {...review, db: "rate.sqlite3"};
+  const rate = await replay([new Response("{}", {status: 429, headers: {"retry-after": "30"}})], rateOptions);
   assert.equal(rate.stats.error, "rate_limited");
   assert.equal(rate.stats.retry_after_ms, 30000);
-  assert.equal((await replay([done()], review)).stats.error, "cooldown");
+  assert.equal((await replay([done()], rateOptions)).stats.error, "cooldown");
   const other = spawnSync(process.execPath, ["--no-warnings", "--input-type=module", "-e", `
     import { Quota } from "${new URL("../../src/legion/worker/pi/quota.mjs", import.meta.url)}";
-    const quota = new Quota("review.sqlite3");
+    const quota = new Quota("rate.sqlite3");
     try { quota.reserve(); } catch (error) { console.log(error.message); }
     quota.close();
   `], {encoding: "utf8", timeout: 5000});

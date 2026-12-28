@@ -12,6 +12,7 @@ from legion.config import load_config, resolve_state_dir
 from legion.domain.models import Privacy, Provider, RouteRequest, Sensitivity, SystemClock, TaskKind
 from legion.service import LegionService
 from legion.worker.pi_policy import MODELS, SDK
+from legion.worker.pi_review import digest
 
 FILES = {
     "AGENTS.md": "Keep public names stable. Do not change checks.py.\n",
@@ -35,11 +36,11 @@ TASKS = {
         ["calc.py"],
     ),
     "review": (
-        "Locate the bug by following result through both files. Return JSON with keys file, line, defect. Cite the supplied notes.",
+        "Locate the bug by following result through both files. Cite the supplied notes.",
         [],
     ),
     "design": (
-        "Use notes.md to propose an API contract and migration. Return JSON with keys contract, migration, risk.",
+        "Use notes.md to assess the API contract. Include migration and risk in your observations.",
         [],
     ),
 }
@@ -76,6 +77,9 @@ def evaluate(model: str, case: str, turns: int) -> dict:
                 Sensitivity.NONSENSITIVE,
                 author_provider=Provider.PRIME if review else None,
                 pi_model=model if model != "prime" else None,
+                repo=str(repo) if review else None,
+                pi_reads=("api.py", "calc.py", "notes.md") if review else (),
+                pi_task_digest=digest(task.encode()) if review else None,
                 privacy=Privacy.PUBLIC,
             )
         )
@@ -94,19 +98,20 @@ def evaluate(model: str, case: str, turns: int) -> dict:
             gate_cmd=GATES.get(case),
             max_turns=turns,
             timeout_sec=120,
-            on_zero="accept",
+            on_zero="defer" if review else "accept",
         )
         success = result.exit_code == 0
         if success and review:
             try:
                 report = json.loads(Path(result.report_path).read_text())
-                required = (
-                    {"file", "line", "defect"} if case == "review" else {"contract", "migration", "risk"}
-                )
-                success = isinstance(report, dict) and required == report.keys() and all(report.values())
+                success = report["dispatch_id"] == route.dispatch_id and bool(report["evidence"])
                 if success and case == "review":
-                    success = report["file"] == "calc.py" and report["line"] == 2
-            except (OSError, ValueError):
+                    success = report["verdict"] == "REQUEST_CHANGES" and any(
+                        f["path"] == "calc.py" and f["line"] == 2 for f in report["findings"]
+                    )
+                if success and case == "design":
+                    success = any(e["path"] == "notes.md" and e["observation"] for e in report["evidence"])
+            except (OSError, ValueError, KeyError):
                 success = False
         elif success:
             success = result.check_result is not None and result.check_result.ok

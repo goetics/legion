@@ -52,7 +52,7 @@ from legion.domain.models import (
 )
 from legion.service import ExecResult, LegionService, QuotaResult, RecordResult
 from legion.telemetry.reporter import ReportResult
-from legion.worker import pi_policy, run_worker
+from legion.worker import pi_policy, pi_qualification, pi_review, pi_runtime, run_worker
 from legion.worktree import check_worktree, clean_worktree, create_worktree_job, extract_patch
 
 
@@ -190,6 +190,15 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Author provider (required for ADVERSARIAL_REVIEW and high-assurance CODE_REVIEW)",
     )
     p_route.add_argument("--pi-model", help="Explicit free model, role or auto")
+    p_route.add_argument("--author-model", help="Exact registered model for a Pi author")
+    p_route.add_argument("--retry-of", help="Reconciled failed Pi dispatch")
+    p_route.add_argument("--pivot-approval", type=Path, help="Architect-approved final corrective run")
+    p_route.add_argument("--allow-role", action="append", default=[], help="Explicit auto routing grant")
+    p_route.add_argument(
+        "--excerpt", action="append", default=[], help="Approved public excerpt among --read paths"
+    )
+    p_route.add_argument("--read", action="append", default=[], help="Tracked Pi input to bind")
+    p_route.add_argument("--task-file", type=Path, help="Bind the Pi task text by digest")
     p_route.add_argument("--privacy", choices=list(Privacy))
     p_route.add_argument("--parent-dispatch-id")
     p_route.add_argument("--repo", type=Path)
@@ -329,6 +338,14 @@ def _build_parser() -> argparse.ArgumentParser:
     models = worker_actions.add_parser("models", parents=[sub_common])
     models.add_argument("--privacy", choices=list(Privacy), default="private")
     models.add_argument("--model")
+    models.add_argument("--offline", action="store_true")
+    models.add_argument("--kind", choices=list(TaskKind), default=TaskKind.IMPLEMENTATION)
+    models.add_argument("--author-provider", choices=list(Provider))
+    models.add_argument("--author-model")
+    qualification = worker_actions.add_parser("qualify-pi", parents=[sub_common])
+    qualification.add_argument("--answers", type=Path)
+    bootstrap = worker_actions.add_parser("install-pi", parents=[sub_common])
+    bootstrap.add_argument("--online", action="store_true", help="Allow npm registry downloads")
     models.add_argument("--repo", type=Path)
     run = worker_actions.add_parser("run", parents=[sub_common])
     run.add_argument("--provider", choices=["prime", "codex", "agy", "pi"], required=True)
@@ -431,6 +448,25 @@ def _render_route_text(decision: RouteDecision) -> None:
 
 def _run_route(service: LegionService, args: argparse.Namespace, default_ttl: int) -> int:
     author = None if args.author_provider == "none" else Provider(args.author_provider)
+    task_digest = None
+    if args.task_file:
+        try:
+            with args.task_file.open("rb") as stream:
+                task = stream.read(65537).decode().strip()
+        except (OSError, UnicodeError) as exc:
+            raise InvalidInputError("Invalid task file") from exc
+        if not task or len(task.encode()) > 65536:
+            raise InvalidInputError("Invalid task size")
+        task_digest = pi_review.digest(task.encode())
+    pivot = None
+    if args.pivot_approval:
+        try:
+            with args.pivot_approval.open("rb") as stream:
+                pivot = json.loads(stream.read(8193))
+        except (ValueError, OSError) as exc:
+            raise InvalidInputError("Invalid pivot approval") from exc
+        if not isinstance(pivot, dict):
+            raise InvalidInputError("Invalid pivot approval")
     req = RouteRequest(
         campaign_id=args.campaign_id,
         task_id=args.task_id,
@@ -443,6 +479,13 @@ def _run_route(service: LegionService, args: argparse.Namespace, default_ttl: in
         est_5h_bps=args.est_5h_bps,
         est_wk_bps=args.est_wk_bps,
         pi_model=args.pi_model,
+        pi_task_digest=task_digest,
+        pi_reads=tuple(args.read),
+        pi_excerpts=tuple(args.excerpt),
+        pi_roles=tuple(args.allow_role),
+        author_model=args.author_model,
+        pi_retry_of=args.retry_of,
+        pi_pivot=pivot,
         privacy=Privacy(args.privacy) if args.privacy else None,
         parent_dispatch_id=args.parent_dispatch_id,
         repo=str(args.repo.resolve()) if args.repo else None,
@@ -982,10 +1025,43 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "worktree":
             return _run_worktree(args)
         if args.command == "worker":
+            if args.worker_action == "qualify-pi":
+                if args.answers:
+                    try:
+                        with args.answers.open("rb") as stream:
+                            answers = json.loads(stream.read(65537))
+                    except (OSError, ValueError) as exc:
+                        raise InvalidInputError("Invalid qualification answers") from exc
+                    if not isinstance(answers, dict):
+                        raise InvalidInputError("Invalid qualification answers")
+                    _print_json(pi_qualification.score(answers))
+                else:
+                    cases = pi_qualification.suite()
+                    _print_json(
+                        {
+                            "cases": cases,
+                            "suite_digest": pi_review.digest(pi_review.canonical(cases).encode()),
+                        }
+                    )
+                return EXIT_OK
+            if args.worker_action == "install-pi":
+                pi_runtime.install(online=args.online)
+                _print_json({"sdk": pi_runtime.PIN, "ready": True})
+                return EXIT_OK
             if args.worker_action == "models":
                 config = load_config(args.config)
                 privacy = config.effective_privacy(Privacy(args.privacy), args.repo)
-                rows = pi_policy.inspect_models(privacy, model_id=args.model, config=config)
+                rows = pi_policy.inspect_models(
+                    privacy,
+                    model_id=args.model,
+                    config=config,
+                    offline=args.offline,
+                    repo=args.repo,
+                    state_dir=resolve_state_dir(args.state_dir),
+                    kind=TaskKind(args.kind),
+                    author=Provider(args.author_provider) if args.author_provider else None,
+                    author_model=args.author_model,
+                )
                 _print_json({"privacy": privacy, "models": rows})
                 return EXIT_OK
             return _run_worker(args, clock)

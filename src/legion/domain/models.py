@@ -385,6 +385,7 @@ class DispatchRecord:
     reasoning_tokens: int | None = None
     total_tokens: int | None = None
     cost_usd: float | None = None
+    pi_binding: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -439,6 +440,14 @@ class RouteRequest:
     privacy: Privacy | None = None
     parent_dispatch_id: str | None = None
     repo: str | None = None
+    author_model: str | None = None
+    pi_reads: tuple[str, ...] = ()
+    pi_excerpts: tuple[str, ...] = ()
+    pi_task_digest: str | None = None
+    pi_roles: tuple[str, ...] = ()
+    pi_retry_of: str | None = None
+    pi_pivot: dict[str, Any] | None = None
+    pi_binding: str | None = None
 
 
 @dataclass(frozen=True)

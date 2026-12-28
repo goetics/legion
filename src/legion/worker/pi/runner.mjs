@@ -5,7 +5,7 @@ import { groqProvider } from "@earendil-works/pi-ai/providers/groq";
 import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
 import { instructions, tools, verify } from "./tools.mjs";
 import { runOpenCode } from "./opencode.mjs";
-import { Quota, transport } from "./quota.mjs";
+import { Quota, transport, retryAfter } from "./quota.mjs";
 
 const bytes = value => Buffer.byteLength(JSON.stringify(value));
 const estimate = value => Math.ceil(value / 4);
@@ -33,6 +33,10 @@ function usage(raw, stats) {
   if (raw.cost > 0 || raw.is_byok || raw.cost_details?.upstream_inference_cost > 0) {
     throw Error("unexpected_charge");
   }
+  if (raw.cost !== 0 || ![raw.prompt_tokens, raw.completion_tokens, raw.total_tokens].every(
+    count => Number.isSafeInteger(count) && count > 0
+  ) || raw.total_tokens !== raw.prompt_tokens + raw.completion_tokens) throw Error("missing_usage");
+
 }
 
 function payload(options, stats, system, context, params) {
@@ -77,7 +81,7 @@ export async function run(options, send = fetch, executeClient) {
   const origin = options.model.provider ?? "openrouter";
   const stats = {
     runner: "pi-runner", provider: origin, model: options.model.id, endpoint: options.model.tag,
-    task_id: options.taskId, requests: 0, retries: 0, rate_limits: 0, tool_calls: 0, tool_errors: 0,
+    dispatch_id: options.dispatchId, task_id: options.taskId, requests: 0, retries: 0, rate_limits: 0, tool_calls: 0, tool_errors: 0,
     verifications: 0, verified: null, error: null, usage: {}, first_token_ms: null, input_by_turn: [],
   };
   const start = performance.now();
@@ -118,6 +122,8 @@ export async function run(options, send = fetch, executeClient) {
   let raw;
   let partial;
   let invalid;
+  let identity;
+  let finished;
   const fail = code => { stats.error ??= code; };
   try {
     const url = groq ? "https://api.groq.com/openai/v1/models" : "https://openrouter.ai/api/v1/key";
@@ -127,6 +133,11 @@ export async function run(options, send = fetch, executeClient) {
     });
     if (!response.ok) {
       stats.http_status = response.status;
+      if ([429, 402].includes(response.status)) {
+        stats.limit_scope = "account";
+        stats.retry_after_ms = retryAfter(response.headers.get("retry-after")) || (response.status === 429 ? 60000 : 86400000);
+        stats.retry_at_ms = quota.holdAccount(stats.retry_after_ms);
+      }
       fail(errors[response.status] ?? "quota_unavailable");
       return stats;
     }
@@ -140,14 +151,21 @@ export async function run(options, send = fetch, executeClient) {
       return stats;
     }
     const daily = groq ? undefined : account.free_model_daily_requests;
+    if (!groq && !Number.isSafeInteger(daily?.remaining)) {
+      fail("quota_unavailable");
+      return stats;
+    }
     if (Number.isSafeInteger(daily?.remaining)) {
       stats.daily_remaining = daily.remaining;
       if (daily.remaining <= 0) {
+        stats.limit_scope = "account";
+        stats.retry_at_ms = quota.holdAccount(86400000);
         fail("daily_quota");
         return stats;
       }
       options.turns = Math.min(options.turns, daily.remaining);
     }
+    if (options.candidate) stats.inspected = [];
     const context = instructions(options);
     const system = "Follow repository instructions. Verify changes and report unresolved issues.";
     const extra = options.readable.filter(file => !options.owned.includes(file));
@@ -163,6 +181,8 @@ export async function run(options, send = fetch, executeClient) {
       identity: { attribution: null },
       streamFn: (selected, transcript, settings) => {
         raw = undefined;
+        identity = false;
+        finished = false;
         partial = new Map();
         invalid = false;
         return provider.streamSimple(selected, transcript, {
@@ -178,8 +198,15 @@ export async function run(options, send = fetch, executeClient) {
           },
           onProviderStreamEvent: chunk => {
             if (chunk.model && chunk.model !== options.model.id) fail("model_mismatch");
+            if (chunk.model === options.model.id) identity = true;
+            if (chunk.choices?.[0]?.finish_reason) finished = true;
             if (chunk.error) fail("incomplete_stream");
-            if (chunk.usage) raw = chunk.usage;
+            if (chunk.usage) {
+              if (chunk.usage.cost > 0 || chunk.usage.is_byok || chunk.usage.cost_details?.upstream_inference_cost > 0) {
+                fail("unexpected_charge");
+              }
+              raw = chunk.usage;
+            }
             const delta = chunk.choices?.[0]?.delta;
             if (delta?.refusal) fail("refusal");
             if (delta?.content || delta?.reasoning || delta?.reasoning_content || delta?.tool_calls) {
@@ -201,11 +228,10 @@ export async function run(options, send = fetch, executeClient) {
         agent.abort();
       }
       if (event.type !== "message_end" || event.message.role !== "assistant") return;
-      io.release();
       const message = event.message;
       if (raw) {
         stats.input_by_turn.push(raw.prompt_tokens ?? null);
-        try { usage(raw, stats); } catch { fail("unexpected_charge"); }
+        try { usage(raw, stats); } catch (error) { fail(error.message); }
       }
       if (message.stopReason === "error") {
         const text = message.errorMessage ?? "";
@@ -217,6 +243,8 @@ export async function run(options, send = fetch, executeClient) {
         } else fail(errors[stats.http_status] ?? (stats.http_status >= 500 ? "unavailable" : "incomplete_stream"));
       } else if (message.stopReason === "length") fail("output_limit");
       else if (message.stopReason === "aborted") fail("cancelled");
+      else if (!identity) fail("model_mismatch");
+      else if (!finished || !stats.complete_stream) fail("incomplete_stream");
       else if (!raw) fail("missing_usage");
       if (message.stopReason === "toolUse") {
         for (const args of partial.values()) {
@@ -230,10 +258,14 @@ export async function run(options, send = fetch, executeClient) {
         if (finalText.startsWith("STATUS: CONFLICT")) fail("task_conflict");
         if (finalText?.includes(options.key)) fail("credential_in_output");
       }
+      io.release(0, null, 200);
       if (stats.error) agent.abort();
     });
     await agent.prompt(options.task + files);
     if (!finalText) fail("missing_result");
+    if (options.candidate && JSON.stringify(stats.inspected) !== JSON.stringify(options.candidate.read)) {
+      fail("incomplete_review");
+    }
     if (!stats.error && options.gate) {
       stats.verified = verify(options.gate);
       if (!stats.verified) fail("verification_failed");

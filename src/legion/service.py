@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from legion.config import LegionConfig
-from legion.domain.errors import InvalidInputError, NoEligibleProviderError, QuotaPollError
+from legion.domain.errors import ExecPolicyError, InvalidInputError, NoEligibleProviderError, QuotaPollError
 from legion.domain.models import (
     BPS_SCALE,
     PI_PROVIDERS,
@@ -424,6 +424,16 @@ class LegionService:
         request = replace(
             request, privacy=privacy, kind=norm_kind, sensitivity=norm_sensitivity, assurance_tier=norm_tier
         )
+        if not request.pi_model and (
+            request.pi_reads
+            or request.pi_task_digest
+            or request.pi_excerpts
+            or request.pi_roles
+            or request.pi_retry_of
+            or request.pi_pivot
+            or request.author_model
+        ):
+            raise InvalidInputError("Pi options require --pi-model")
         if request.pi_model is not None:
             if (
                 privacy in {Privacy.RESTRICTED, Privacy.LOCAL_ONLY}
@@ -431,33 +441,15 @@ class LegionService:
             ):
                 raise NoEligibleProviderError("privacy_ineligible: Pi requires nonsensitive scope")
             if norm_kind not in {TaskKind.IMPLEMENTATION, TaskKind.CODE_REVIEW}:
+                if norm_kind is TaskKind.ADVERSARIAL_REVIEW:
+                    raise NoEligibleProviderError(
+                        "adversarial review requires qualified role and approved Ars policy"
+                    )
                 raise NoEligibleProviderError("unsupported Pi task kind")
             if norm_kind is TaskKind.CODE_REVIEW and request.author_provider is None:
                 raise NoEligibleProviderError("Pi review requires an independent author provider")
-            if request.pi_model == "auto":
-                if privacy is Privacy.PRIVATE and not any(
-                    pi_policy.admission(m, privacy, self._config) is None
-                    for m in pi_policy.MODELS + pi_policy.DIRECT_MODELS
-                ):
-                    raise NoEligibleProviderError("privacy_ineligible: no current private approval")
-                rows = pi_policy.inspect_models(privacy, config=self._config)
-                available = [
-                    r
-                    for r in rows
-                    if r["eligible"]
-                    and r["role"] != "legion_pi_particle"
-                    and (norm_kind != TaskKind.CODE_REVIEW or r["provider"] != request.author_provider)
-                ]
-                if not available:
-                    raise NoEligibleProviderError("no_free_endpoint: no eligible endpoint")
-                model = pi_policy.resolve_model(available[0]["model"])
-            else:
-                model = pi_policy.resolve_model(request.pi_model)
-            if norm_kind is TaskKind.CODE_REVIEW and request.author_provider is model.provider:
-                raise NoEligibleProviderError("Pi review requires an independent author provider")
-            reason = pi_policy.admission(model, privacy, self._config)
-            if reason:
-                raise NoEligibleProviderError(reason)
+            model = pi_policy.select(request, self._config, self._state_dir)
+            request = replace(request, pi_binding=pi_policy.binding(request, model, self._config))
             resolution = ModelResolution(
                 role=model.role,
                 provider=model.provider,
@@ -926,6 +918,8 @@ class LegionService:
 
         existing = self._store.get_dispatch(dispatch_id=dispatch_id, lease_id=lease_id)
         if provider == "pi":
+            if existing.state is not DispatchState.PENDING:
+                raise ExecPolicyError(f"Pi dispatch already {existing.state.value}")
             pi_model = pi_policy.resolve_model(existing.model)
             expected_provider, binary_name = pi_model.provider, "pi-runner"
         else:
@@ -954,19 +948,39 @@ class LegionService:
                 raise InvalidInputError("Pi worker mode does not match dispatch kind")
             if existing.harness_alias != binary_name or existing.role != pi_model.role:
                 raise InvalidInputError("Invalid Pi dispatch binding")
+            if mode == "review" and on_zero == "accept":
+                raise InvalidInputError("Pi review requires manual verdict reconciliation")
+            if mode == "review" and (owned_paths or locked_test_paths or gate_cmd):
+                raise InvalidInputError("Pi review requires read paths only")
             if not dispatch_id or (mode == "implement" and (not owned_paths or not gate_cmd)):
                 raise InvalidInputError("Pi implementation needs a dispatch, ownership and a trusted gate")
         elif read_paths:
             raise InvalidInputError("--read is only for Pi")
+        binding = None
+        if provider == "pi":
+            binding = pi_policy.verify_dispatch(
+                existing, self._config, repo_root, task, read_paths, self._state_dir, self._clock.now_utc()
+            )
         allowed_bins = self._config.exec_allowed_binaries.get(existing.provider, ())
         with capture_signals() as cancellation:
-            claimed_disp, lease_rec = self._store.claim_dispatch_for_exec(
-                dispatch_id=dispatch_id,
-                lease_id=lease_id,
-                cmd_basename=binary_name,
-                allowed_binaries=allowed_bins,
-                now_utc=self._clock.now_utc(),
-            )
+            claimed_disp = existing
+            lease_rec = None
+            claimed = False
+
+            def claim() -> None:
+                nonlocal claimed_disp, lease_rec, claimed
+                claimed_disp, lease_rec = self._store.claim_dispatch_for_exec(
+                    dispatch_id=dispatch_id,
+                    lease_id=lease_id,
+                    cmd_basename=binary_name,
+                    allowed_binaries=allowed_bins,
+                    expected=existing if provider == "pi" else None,
+                    now_utc=self._clock.now_utc(),
+                )
+                claimed = True
+
+            if provider != "pi":
+                claim()
 
             hb_interval: float | None = None
             hb_callback = None
@@ -1002,6 +1016,9 @@ class LegionService:
                     cancellation=cancellation,
                     pi_config=self._config if provider == "pi" else None,
                     pi_task_id=claimed_disp.task_id,
+                    pi_binding=binding,
+                    pi_dispatch_id=claimed_disp.dispatch_id,
+                    pi_claim=claim if provider == "pi" else None,
                     pi_privacy=claimed_disp.privacy or Privacy.PRIVATE,
                     locked_test_paths=locked_test_paths,
                     model=resolved_model,
@@ -1014,8 +1031,13 @@ class LegionService:
                     heartbeat_interval_sec=hb_interval,
                     on_heartbeat=hb_callback,
                 )
-                worker_res = finalize_worker(worker_res, cancellation)
+                if provider != "pi" or mode != "review" or cancellation.signum is not None:
+                    worker_res = finalize_worker(worker_res, cancellation)
+                if not claimed:
+                    return replace(worker_res, dispatch_id=existing.dispatch_id)
             except Exception as exc:
+                if not claimed:
+                    raise
                 fail_now = self._clock.now_utc()
                 if claimed_disp.lease_id is not None:
                     self._store.cancel_lease(
@@ -1210,6 +1232,22 @@ class LegionService:
                 total_tokens=u_total,
                 cost_usd=u_cost,
             )
+            if provider == "pi" and mode == "review" and final_disp_state is DispatchState.COMPLETED:
+                worker_res = finalize_worker(worker_res, cancellation)
+                if worker_res.interrupted_signal is not None:
+                    self._store.finish_dispatch(
+                        claimed_disp.dispatch_id,
+                        state=DispatchState.CANCELLED,
+                        exit_code=worker_res.exit_code,
+                        duration_sec=worker_res.duration_sec,
+                        finished_at_utc=self._clock.now_utc(),
+                        input_tokens=u_in,
+                        cached_input_tokens=u_cached,
+                        output_tokens=u_out,
+                        reasoning_tokens=u_reason,
+                        total_tokens=u_total,
+                        cost_usd=u_cost,
+                    )
             return replace(
                 worker_res,
                 dispatch_id=claimed_disp.dispatch_id,
