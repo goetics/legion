@@ -4,13 +4,19 @@ Legion routes and claims a dispatch, prepares the detached worktree, runs the ch
 
 ## Installation and offline checks
 
-Use a source checkout, Python 3.12+, Node 22.19+ and Linux bubblewrap with user and network namespaces. Pi is optional. The npm lock pins both SDK packages at 1.12.0. Install before opening an untrusted workspace.
+Use Python 3.12+, Node 22.19+ and Linux with procfs and bubblewrap user and network namespaces. Install into a trusted dedicated environment before opening a candidate. The wheel contains the runner and npm lock, with both SDK packages pinned to 1.12.0.
 
 ```sh
-uv sync --locked
-npm ci --prefix src/legion/worker/pi --ignore-scripts --no-audit
-make check-pi
+uv tool install --reinstall .
+legion worker install-pi
+legion worker models --offline --privacy public --kind CODE_REVIEW --author-provider openai --json
 ```
+
+The explicit bootstrap uses cached registry tarballs by default. Use `legion worker install-pi --online` to populate the cache from npm when permitted. It runs locked `npm ci` with lifecycle scripts disabled and replaces the installation's SDK tree. Never run it concurrently with workers. Rerun after replacing the Python installation. The CLI checks the local dependency tree, Node, SDK imports and exact model metadata without installing packages during discovery or execution. Keep the installation, its parent directories and PATH trusted.
+
+For a checkout run `uv sync --locked`, then `uv run --no-sync legion worker install-pi`. Run `UV_OFFLINE=1 make check-pi` and `UV_OFFLINE=1 uv run --no-sync python tests/pi/installed.py` with a populated npm cache. The latter builds a fresh wheel, runs the worker CLI outside the checkout and verifies the missing-SDK and installed states. It exercises worker commands without the optional telemetry import.
+
+See [Free review operations](free-review.md) for exact review commands, approvals and recovery.
 
 The optional check-pi target runs make check, descriptor safety tests, synthetic SSE replay and worktree integration. It requires bubblewrap and Linux procfs. For the stock comparison install the upstream coding agent separately into a disposable directory. Only the comparison reads its prompt builder and stock tool definitions.
 
@@ -53,7 +59,7 @@ Correct the offset in total and verify the empty and nonempty cases.
 TASK
 ```
 
-Use a fresh attempt ID for each new run. `--pi-model` accepts a registered exact ID, role or `auto`. Auto checks current metadata and prefers Nemotron. A worker override must match the dispatch. `legion exec` cannot execute Pi dispatches. A review requires `--kind CODE_REVIEW --author-provider` with an independent author and `--mode review`. Legion checks the persisted author when claiming the dispatch. Older review receipts without an author require a new attempt. Supply only explicitly readable files. Omit paths for supplied-context analysis. Use `legion worktree patch` after successful checks.
+Use a fresh attempt ID for each new run. `--pi-model` accepts a registered exact ID, role or `auto`. Auto requires one or more ordered `--allow-role` grants. A worker override must match the dispatch. `legion exec` cannot execute Pi dispatches. A review requires `--kind CODE_REVIEW --author-provider`, a clean committed repository, explicit tracked `--read` paths and a task file bound at route time. Use `--mode review` with identical inputs. Legacy Pi receipts lack these bindings. Use `legion worktree patch` after successful implementation checks.
 
 | Role | OpenRouter model | Reasoning | Initial assignment | Allowed data | Sensitive? |
 |---|---|---|---|---|---|
@@ -109,7 +115,7 @@ The gate is an operator-supplied trusted command in a read-only workspace with i
 
 The JSON result contains diagnostics and normal Legion usage. The final answer lives in `report.txt`. Prompt, reasoning and tool bodies stay out of normal logs. Input tokens include cached tokens. Output includes reasoning. Missing fields stay unknown. Prompt estimates divide serialized UTF-8 bytes by four, rounded up. A conservative byte ceiling protects context. There is no automatic summarization.
 
-The same Legion state directory coordinates account reservations across processes. Local limits are two concurrent requests, 20/minute and 50 per rolling day. The authenticated key check can lower the task budget. Default timeout is 300 seconds, maximum 30 requests, 15 by default. Only pre-stream 502/503/504 responses get up to two jittered retries. A 429 imposes a shared cooldown respecting Retry-After. SIGTERM and SIGINT cancel the dispatch during startup or execution and reap its process group. Failed worktrees retain partial files for diagnosis. The runner never unlinks a failed write by name. Only a completed worker publishes its staged report. A timeout, missing usage, malformed tool call, refusal, incomplete stream or gate failure terminates the run. Inspect `diagnostics.error` before scheduling a new attempt. A 404 can mean the provider cannot satisfy the combined privacy, price and capability filters.
+The same Legion state directory coordinates account reservations across processes. Local limits are two concurrent requests, 20/minute and 50 per rolling day. The authenticated key check can lower the task budget. Default timeout is 300 seconds, maximum 30 requests, 15 by default. Pre-stream 502/503/504 responses and explicitly classified endpoint congestion permit at most two retries within the original request and time limits. Unknown or account-wide 429s impose a shared hold. See the recovery procedure for details. SIGTERM and SIGINT cancel the dispatch during startup or execution and reap its process group. Failed worktrees retain partial files for diagnosis. The runner never unlinks a failed write by name. Only a completed worker publishes its staged report. A timeout, missing usage, malformed tool call, refusal, incomplete stream or gate failure terminates the run. Inspect `diagnostics.error` before scheduling a new attempt. A 404 can mean the provider cannot satisfy the combined privacy, price and capability filters.
 
 ## Evaluation
 
@@ -159,7 +165,7 @@ legion worker models --model legion_opencode_deepseek --privacy private --repo .
 legion worker models --model legion_opencode_hy --privacy private --repo . --json
 ```
 
-Both providers require explicit `free_only = true` for an account verified to have no paid usage. Groq has no per-request zero-price cap. Confirm the account tier and disable paid billing before enabling it. For private use the same six approval flags as `[pi.private]` are required with a current date and the endpoint agreement. The following example deliberately blocks execution until the account and agreement are verified.
+Both providers require explicit `free_only = true` for an account verified to have no paid usage and a current exact endpoint agreement, including for public tasks. Groq has no per-request zero-price cap. Confirm the account tier and disable paid billing before enabling it. For private use the same six approval flags as `[pi.private]` are required with a current date and the endpoint agreement. The following example deliberately blocks execution until the account and agreement are verified.
 
 ```toml
 [pi]
@@ -192,8 +198,8 @@ no_byok = false
 accept_legal_exceptions = false
 ```
 
-**Groq.** Use `auth = "pi"` for the Groq login or `auth = "legion"` with `LEGION_GROQ_API_KEY` or `GROQ_API_KEY`. The worker checks the authenticated models list, uses the fixed Groq origin and rechecks approval expiry on retries. [Groq data controls](https://console.groq.com/docs/your-data) require account ZDR for private code. The local quota uses the [free plan limits](https://console.groq.com/docs/rate-limits) of 10 requests/minute, 100/day and 8k tokens/minute, 200k/day. The reservation conservatively counts serialized request bytes plus up to 1,024 output tokens per call. Use small files. Actual limits depend on the account. GPT-OSS remains outside the registry pending [cache review](https://console.groq.com/docs/prompt-caching).
+**Groq.** Use `auth = "pi"` for the Groq login or `auth = "legion"` with `LEGION_GROQ_API_KEY` or `GROQ_API_KEY`. The worker checks the authenticated models list and uses the fixed Groq origin. An absent explicit zero cost in usage blocks publication. [Groq data controls](https://console.groq.com/docs/your-data) require account ZDR for private code. The local quota uses the [free plan limits](https://console.groq.com/docs/rate-limits) of 10 requests/minute, 100/day and 8k tokens/minute, 200k/day. The reservation conservatively counts serialized request bytes plus up to 1,024 output tokens per call. Use small files. Actual limits depend on the account. GPT-OSS remains outside the registry pending [cache review](https://console.groq.com/docs/prompt-caching).
 
-**OpenCode.** Install `opencode` v2.6.7 on PATH and supply `LEGION_OPENCODE_API_KEY` or `OPENCODE_API_KEY` through Legion's secret source. [Free chat requires the OpenCode client](https://opencode.ai/docs/console/api/inference/). The worker uses `opencode run --standalone` with a fixed title, deny-all tools, isolated temporary home and in-memory database. The client receives only the authorized files and task through stdin. It returns a review or a JSON edit list. Legion applies exact replacements and exclusive creates through its existing file tools and runs the trusted gate. An extra step, nonzero cost, malformed edits or a failed gate blocks publication. The local reservation counts one client invocation. Client-internal retries and undisclosed upstream quotas are outside Legion's accounting. Promotional availability can change. Avoid batches.
+**OpenCode.** Install `opencode` v2.6.7 on PATH and supply `LEGION_OPENCODE_API_KEY` or `OPENCODE_API_KEY` through Legion's secret source. [Free chat requires the OpenCode client](https://opencode.ai/docs/console/api/inference/). The worker uses `opencode run --standalone` with a fixed title, deny-all tools, isolated temporary home and in-memory database. The client receives only the authorized files and task through stdin. Only scoped implementation is eligible. The client does not expose sufficient effective model evidence for independent review. The DeepSeek entry also conflicts with the current Ars banlist. The client returns a JSON edit list. Legion applies exact replacements and exclusive creates through its existing file tools and runs the trusted gate. An extra step, nonzero cost, malformed edits or a failed gate blocks publication. The local reservation counts one client invocation. Client-internal retries and undisclosed upstream quotas are outside Legion's accounting. Promotional availability can change. Avoid batches.
 
 These routes require separate account attestations. Unlike OpenRouter, neither direct client exposes a live strict ZDR feed. Check account settings and renew the approval within 30 days. Never reuse an approval across providers.
