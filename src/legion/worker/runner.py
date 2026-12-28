@@ -10,11 +10,14 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from legion.config import LegionConfig
 from legion.domain.errors import InvalidInputError, LegionError
+from legion.domain.models import Privacy
 from legion.exec.runner import ExecRunResult, _reap_process_group
+from legion.worker import pi_policy
 from legion.worker.adapters import (
     WorkerCommandSpec,
     WorkerMode,
@@ -74,10 +77,10 @@ def _execute(
                 spec.argv,
                 executable=executable,
                 cwd=cwd,
-                env={**os.environ, **spec.env},
+                env=spec.env if spec.provider == "pi" else {**os.environ, **spec.env},
                 stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                 stdout=stdout,
-                stderr=stderr,
+                stderr=subprocess.DEVNULL if spec.provider == "pi" else stderr,
                 start_new_session=True,
             )
         except OSError as exc:
@@ -118,6 +121,10 @@ def run_worker(
     task: str,
     *,
     owned_paths: Sequence[str] = (),
+    read_paths: Sequence[str] = (),
+    pi_config: LegionConfig | None = None,
+    pi_task_id: str | None = None,
+    pi_privacy: Privacy = Privacy.PRIVATE,
     locked_test_paths: Sequence[str] = (),
     model: str | None = None,
     effort: str | None = None,
@@ -139,6 +146,12 @@ def run_worker(
         raise InvalidInputError("timeout_sec must be positive and finite")
     if max_turns < 1:
         raise InvalidInputError("max_turns must be at least 1")
+    if provider == "pi":
+        if pi_config is None or not pi_task_id:
+            raise InvalidInputError("Pi requires a routed dispatch")
+        if allow_symlinks or allow_submodules or max_turns > 30:
+            raise InvalidInputError("Invalid Pi execution limits")
+        timeout_sec = timeout_sec or 300
     prompt = build_worker_prompt(
         task, mode=mode, owned_paths=owned_paths, locked_test_paths=locked_test_paths
     )
@@ -197,24 +210,69 @@ def run_worker(
     logs.mkdir(mode=0o700)
     stdout_log = logs / "stdout.log"
     stderr_log = logs / "stderr.log"
-    execution = _execute(
-        spec,
-        executable,
-        cwd,
-        stdout_log,
-        stderr_log,
-        timeout_sec,
-        heartbeat_interval_sec=heartbeat_interval_sec,
-        on_heartbeat=on_heartbeat,
-    )
+    diagnostics: dict[str, object] | None = None
+    if provider == "pi":
+        if pi_config is None:
+            raise InvalidInputError("Missing Pi configuration")
+        spec = replace(spec, env={"PATH": "/usr/bin:/bin", "HOME": str(job_dir), "LEGION_WORKER_ACTIVE": "1"})
+        options, error = pi_policy.prepare(
+            config=pi_config,
+            privacy=pi_privacy,
+            model_id=model or "",
+            cwd=cwd,
+            job_dir=job_dir,
+            state_dir=state_dir,
+            task=prompt,
+            task_id=pi_task_id or "",
+            owned=owned_paths,
+            locked=locked_test_paths,
+            readable=read_paths,
+            mode=mode,
+            gate=gate_cmd,
+            turns=max_turns,
+        )
+        if error:
+            diagnostics = {"error": error, "model": model, "provider": "openrouter", "task_id": pi_task_id}
+        else:
+            spec = replace(spec, stdin_text=json.dumps(options))
+    if diagnostics is not None:
+        stdout_log.write_text("")
+        stderr_log.write_text("")
+        execution = ExecRunResult(1, False, None, 0.0)
+    else:
+        execution = _execute(
+            spec,
+            executable,
+            cwd,
+            stdout_log,
+            stderr_log,
+            timeout_sec,
+            heartbeat_interval_sec=heartbeat_interval_sec,
+            on_heartbeat=on_heartbeat,
+        )
     stdout_text = stdout_log.read_text(encoding="utf-8", errors="replace") if stdout_log.exists() else ""
     parsed = parse_worker_output(provider, stdout_text)
+    if provider == "pi" and diagnostics is None:
+        diagnostics = parsed.diagnostics
+        if execution.timed_out:
+            diagnostics = {
+                "error": "timeout",
+                "model": model,
+                "provider": "openrouter",
+                "task_id": pi_task_id,
+            }
+        elif not diagnostics or (not diagnostics.get("error") and not spec.report_path.is_file()):
+            diagnostics = {"error": "invalid_result"}
+        if diagnostics.get("error") and execution.exit_code == 0:
+            execution = replace(execution, exit_code=1)
     if parsed.usage is not None:
         (job_dir / "usage.json").write_text(
             json.dumps(parsed.usage.to_dict(), indent=2) + "\n",
             encoding="utf-8",
         )
-    if provider != "codex" and (not spec.report_path.exists() or not spec.report_path.stat().st_size):
+    if provider not in ("codex", "pi") and (
+        not spec.report_path.exists() or not spec.report_path.stat().st_size
+    ):
         if parsed.report_text is not None:
             spec.report_path.write_text(parsed.report_text, encoding="utf-8")
         else:
@@ -246,4 +304,5 @@ def run_worker(
         stderr_log=str(stderr_log),
         check_result=check_result,
         usage=parsed.usage,
+        diagnostics=diagnostics,
     )

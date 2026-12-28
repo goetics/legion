@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from legion.domain.errors import ConfigError
-from legion.domain.models import AssuranceTier, ModelResolution, Provider, QuotaProvider, TaskKind
+from legion.domain.models import AssuranceTier, ModelResolution, Privacy, Provider, QuotaProvider, TaskKind
 
 CATALOG_REVISION = "roles.toml@2026-12-16"
 GeminiRoutingMode = Literal["direct_first", "direct_only", "openrouter_only"]
@@ -60,6 +60,7 @@ _DEFAULT_AFFINITY: dict[tuple[QuotaProvider, TaskKind], float] = {
 
 _DEFAULT_EXEC_ALLOWED_BINARIES: dict[Provider, tuple[str, ...]] = {
     Provider.PRIME: ("prime-agent",),
+    Provider.OPENROUTER: ("pi-runner",),
     Provider.OPENAI: ("codex",),
     Provider.GOOGLE: ("agy",),
     Provider.LOCAL: (),
@@ -236,6 +237,22 @@ class LegionConfig:
     exec_heartbeat_fraction: float = 0.33
     exec_kill_grace_sec: float = 5.0
     gemini_routing_mode: GeminiRoutingMode = "direct_first"
+
+    privacy_default: Privacy | None = None
+    privacy_paths: dict[Path, Privacy] = field(default_factory=dict)
+    pi_private: dict[str, Any] = field(default_factory=dict)
+    pi_context: int = 65536
+    pi_max_tokens: int = 8192
+
+    def effective_privacy(self, task: Privacy, repo: Path | None = None) -> Privacy:
+        levels = [task]
+        if self.privacy_default:
+            levels.append(self.privacy_default)
+        if repo:
+            levels.extend(
+                level for path, level in self.privacy_paths.items() if repo.resolve().is_relative_to(path)
+            )
+        return max(levels, key=list(Privacy).index)
 
     def allowed_binaries_for(self, provider: Provider) -> tuple[str, ...]:
         return self.exec_allowed_binaries.get(provider, ())
@@ -438,6 +455,28 @@ def load_config(path: Path | None = None) -> LegionConfig:
     except (OSError, tomllib.TOMLDecodeError) as exc:
         raise ConfigError(f"Failed to read config {resolved}: {exc}") from exc
 
+    try:
+        privacy = raw.get("privacy", {})
+        default = Privacy(privacy["default"]) if "default" in privacy else None
+        paths: dict[Path, Privacy] = {}
+        for group in ("workspaces", "repositories"):
+            for directory, level in privacy.get(group, {}).items():
+                target = Path(directory).expanduser().resolve()
+                paths[target] = max(
+                    Privacy(level), paths.get(target, Privacy.PUBLIC), key=list(Privacy).index
+                )
+        pi = raw.get("pi", {})
+        if (
+            not isinstance(pi, dict)
+            or not isinstance(privacy, dict)
+            or set(privacy) - {"default", "workspaces", "repositories"}
+        ):
+            raise ConfigError("Invalid privacy configuration")
+        if set(pi) - {"context", "max_tokens", "private"} or not isinstance(pi.get("private", {}), dict):
+            raise ConfigError("Invalid Pi configuration")
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ConfigError("Invalid privacy or Pi configuration") from exc
+
     quota_sec = raw.get("quota", {})
     routing_sec = raw.get("routing", {})
     exec_sec = raw.get("exec", {})
@@ -452,6 +491,11 @@ def load_config(path: Path | None = None) -> LegionConfig:
         raise ConfigError("Config 'heartbeat_fraction' must be in (0.0, 1.0)")
 
     return LegionConfig(
+        privacy_default=default,
+        privacy_paths=paths,
+        pi_private=pi.get("private", {}),
+        pi_context=_get_positive_int(pi, "context", 65536, minimum=1024),
+        pi_max_tokens=_get_positive_int(pi, "max_tokens", 8192, minimum=1),
         cache_ttl_sec=_get_positive_int(quota_sec, "cache_ttl_sec", 60, minimum=0),
         max_stale_sec=_get_positive_int(quota_sec, "max_stale_sec", 900, minimum=0),
         circuit_failure_threshold=_get_positive_int(quota_sec, "circuit_failure_threshold", 3, minimum=1),

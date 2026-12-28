@@ -47,6 +47,7 @@ class WorkerUsage:
 class ParsedWorkerOutput:
     usage: WorkerUsage | None
     report_text: str | None
+    diagnostics: dict[str, Any] | None = None
 
 
 def _opt_non_neg_int(value: Any) -> int | None:
@@ -271,6 +272,23 @@ def _parse_prime_output(stdout_text: str) -> ParsedWorkerOutput:
 
 def parse_worker_output(provider: WorkerProvider, stdout_text: str) -> ParsedWorkerOutput:
     """Extract normalized token usage and clean report text from worker stdout."""
+    if provider == "pi":
+        try:
+            result = json.loads(stdout_text)
+            if not isinstance(result, dict) or result.get("runner") != "pi-runner":
+                return ParsedWorkerOutput(None, None)
+            raw = result.pop("usage")
+            usage = WorkerUsage(
+                input_tokens=_opt_non_neg_int(raw["input_tokens"]),
+                output_tokens=_opt_non_neg_int(raw["output_tokens"]),
+                cached_input_tokens=_opt_non_neg_int(raw["cached_input_tokens"]),
+                reasoning_tokens=_opt_non_neg_int(raw["reasoning_tokens"]),
+                total_tokens=_opt_non_neg_int(raw["total_tokens"]),
+                cost_usd=_opt_non_neg_float(raw["cost_usd"]),
+            )
+            return ParsedWorkerOutput(usage if usage.has_tokens else None, None, result)
+        except (ValueError, TypeError, KeyError):
+            return ParsedWorkerOutput(None, None)
     if provider == "codex":
         return _parse_codex_output(stdout_text)
     if provider == "agy":

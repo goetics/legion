@@ -64,7 +64,15 @@ def build_worker_command(
 ) -> WorkerCommandSpec:
     env = {"LEGION_WORKER_ACTIVE": "1"}
     stdin_text = None
-    if provider == "prime":
+    if provider == "pi":
+        from legion.worker.pi_policy import RUNNER, resolve_model
+
+        selected = resolve_model(model or "")
+        if selected.effort != effort:
+            raise InvalidInputError("Invalid Pi effort")
+        argv = ["node", "--no-warnings", "--max-old-space-size=512", str(RUNNER)]
+        stdin_text = prompt
+    elif provider == "prime":
         if mode != "implement":
             raise InvalidInputError("prime worker only supports implement mode")
         argv = [

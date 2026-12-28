@@ -37,6 +37,7 @@ from legion.domain.models import (
     AttemptEvent,
     MeasurementStatus,
     Outcome,
+    Privacy,
     Provider,
     QuotaProvider,
     RouteDecision,
@@ -51,7 +52,7 @@ from legion.domain.models import (
 )
 from legion.service import ExecResult, LegionService, QuotaResult, RecordResult
 from legion.telemetry.reporter import ReportResult
-from legion.worker import run_worker
+from legion.worker import pi_policy, run_worker
 from legion.worktree import check_worktree, clean_worktree, create_worktree_job, extract_patch
 
 
@@ -188,6 +189,10 @@ def _build_parser() -> argparse.ArgumentParser:
         default="none",
         help="Author provider (required for ADVERSARIAL_REVIEW and high-assurance CODE_REVIEW)",
     )
+    p_route.add_argument("--pi-model", help="Explicit free model, role or auto")
+    p_route.add_argument("--privacy", choices=list(Privacy))
+    p_route.add_argument("--parent-dispatch-id")
+    p_route.add_argument("--repo", type=Path)
     p_route.add_argument("--est-tokens", type=int, default=None, help="Estimated total context tokens")
     p_route.add_argument("--est-5h-bps", type=int, default=None, help="Estimated 5h quota cost in bps")
     p_route.add_argument("--est-wk-bps", type=int, default=None, help="Estimated weekly quota cost in bps")
@@ -321,8 +326,12 @@ def _build_parser() -> argparse.ArgumentParser:
 
     worker = sub.add_parser("worker", parents=[sub_common], help="Run a provider worker")
     worker_actions = worker.add_subparsers(dest="worker_action", required=True)
+    models = worker_actions.add_parser("models", parents=[sub_common])
+    models.add_argument("--privacy", choices=list(Privacy), default="private")
+    models.add_argument("--model")
+    models.add_argument("--repo", type=Path)
     run = worker_actions.add_parser("run", parents=[sub_common])
-    run.add_argument("--provider", choices=["prime", "codex", "agy"], required=True)
+    run.add_argument("--provider", choices=["prime", "codex", "agy", "pi"], required=True)
     run.add_argument("--mode", choices=["implement", "review"], required=True)
     run.add_argument("--repo", type=Path, required=True)
     run.add_argument("--dispatch-id", default=None, help="Dispatch ID returned by `legion route`")
@@ -337,6 +346,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default="defer",
         help="With --dispatch-id/--lease-id on exit 0: 'defer' (default) or 'accept'",
     )
+    run.add_argument("--read", action="append", default=[], help="Pi readable tracked path")
     run.add_argument("--owned", action="append", default=[])
     run.add_argument("--locked-test", action="append", default=[])
     run.add_argument("--model")
@@ -432,6 +442,10 @@ def _run_route(service: LegionService, args: argparse.Namespace, default_ttl: in
         est_tokens=args.est_tokens,
         est_5h_bps=args.est_5h_bps,
         est_wk_bps=args.est_wk_bps,
+        pi_model=args.pi_model,
+        privacy=Privacy(args.privacy) if args.privacy else None,
+        parent_dispatch_id=args.parent_dispatch_id,
+        repo=str(args.repo.resolve()) if args.repo else None,
         allow_prime=not bool(args.exclude_prime),
         lease_ttl_sec=args.lease_ttl if args.lease_ttl is not None else default_ttl,
         refresh=bool(args.refresh),
@@ -847,6 +861,7 @@ def _run_worker(args: argparse.Namespace, clock: SystemClock) -> int:
             dispatch_id=args.dispatch_id,
             lease_id=args.lease_id,
             owned_paths=args.owned,
+            read_paths=args.read,
             locked_test_paths=args.locked_test,
             model=args.model,
             effort=args.effort,
@@ -858,6 +873,8 @@ def _run_worker(args: argparse.Namespace, clock: SystemClock) -> int:
             on_zero=args.on_zero,
         )
     else:
+        if args.provider == "pi":
+            raise InvalidInputError("Pi requires a routed dispatch")
         result = run_worker(
             repo_root=args.repo,
             state_dir=state_dir,
@@ -865,6 +882,7 @@ def _run_worker(args: argparse.Namespace, clock: SystemClock) -> int:
             mode=args.mode,
             task=task,
             owned_paths=args.owned,
+            read_paths=args.read,
             locked_test_paths=args.locked_test,
             model=args.model,
             effort=args.effort,
@@ -964,6 +982,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "worktree":
             return _run_worktree(args)
         if args.command == "worker":
+            if args.worker_action == "models":
+                config = load_config(args.config)
+                privacy = config.effective_privacy(Privacy(args.privacy), args.repo)
+                rows = pi_policy.inspect_models(privacy, model_id=args.model, policy=config.pi_private)
+                _print_json({"privacy": privacy, "models": rows})
+                return EXIT_OK
             return _run_worker(args, clock)
         config = load_config(args.config)
         state_dir = resolve_state_dir(args.state_dir)

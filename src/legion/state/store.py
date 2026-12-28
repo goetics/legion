@@ -22,6 +22,7 @@ from legion.domain.models import (
     LeaseRecord,
     LeaseState,
     ModelResolution,
+    Privacy,
     Provider,
     ProviderQuotaSnapshot,
     QuotaProvider,
@@ -54,6 +55,10 @@ def compute_request_fingerprint(
             "req_5h_bps": req_5h_bps,
             "req_wk_bps": req_wk_bps,
             "allow_prime": request.allow_prime,
+            "pi_model": request.pi_model,
+            "privacy": request.privacy,
+            "parent": request.parent_dispatch_id,
+            "repo": request.repo,
         },
         sort_keys=True,
         separators=(",", ":"),
@@ -227,6 +232,7 @@ class CoordStore:
                     conn.execute("ALTER TABLE leases ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT ''")
                 disp_cols = {r["name"] for r in conn.execute("PRAGMA table_info(dispatches)").fetchall()}
                 for col_name, col_type in (
+                    ("privacy", "TEXT"),
                     ("input_tokens", "INTEGER"),
                     ("cached_input_tokens", "INTEGER"),
                     ("output_tokens", "INTEGER"),
@@ -712,8 +718,8 @@ class CoordStore:
                 INSERT INTO dispatches (
                     dispatch_id, lease_id, campaign_id, task_id, attempt_id,
                     kind, provider, model, harness_alias, role, effort,
-                    state, created_at_utc, request_fingerprint
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    state, created_at_utc, request_fingerprint, privacy
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     dispatch_id,
@@ -730,6 +736,7 @@ class CoordStore:
                     DispatchState.PENDING.value,
                     now_str,
                     fingerprint,
+                    request.privacy,
                 ),
             )
             created_lease = LeaseRecord(
@@ -820,6 +827,7 @@ class CoordStore:
             attempt_id=str(row["attempt_id"]),
             kind=TaskKind(row["kind"]),
             provider=Provider(row["provider"]),
+            privacy=Privacy(row["privacy"]) if row["privacy"] else None,
             model=str(row["model"]),
             harness_alias=str(row["harness_alias"]),
             role=str(row["role"]),
@@ -871,6 +879,8 @@ class CoordStore:
                 if (
                     disp.state in {DispatchState.PENDING, DispatchState.RUNNING, DispatchState.COMPLETED}
                     and stored_fp == fingerprint
+                    and disp.model == resolution.model
+                    and disp.provider == resolution.provider
                 ):
                     return disp.dispatch_id, True
                 raise InvalidInputError(
@@ -886,8 +896,8 @@ class CoordStore:
                 INSERT INTO dispatches (
                     dispatch_id, lease_id, campaign_id, task_id, attempt_id,
                     kind, provider, model, harness_alias, role, effort,
-                    state, created_at_utc, request_fingerprint
-                ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    state, created_at_utc, request_fingerprint, privacy
+                ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     dispatch_id,
@@ -903,6 +913,7 @@ class CoordStore:
                     DispatchState.PENDING.value,
                     now_str,
                     fingerprint,
+                    request.privacy,
                 ),
             )
             return dispatch_id, False

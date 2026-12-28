@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from legion.config import LegionConfig
-from legion.domain.errors import InvalidInputError, QuotaPollError
+from legion.domain.errors import InvalidInputError, NoEligibleProviderError, QuotaPollError
 from legion.domain.models import (
     BPS_SCALE,
     SCHEMA_VERSION,
@@ -23,7 +23,9 @@ from legion.domain.models import (
     LeaseRecord,
     LeaseState,
     MeasurementStatus,
+    ModelResolution,
     Outcome,
+    Privacy,
     Provider,
     ProviderQuotaSnapshot,
     QuotaProvider,
@@ -44,6 +46,7 @@ from legion.routing.constraints import requires_cross_provider
 from legion.state.store import MAX_LEASE_TTL_SEC, CoordStore
 from legion.telemetry.logger import TelemetryLogger
 from legion.telemetry.reporter import ReportResult, generate_report, parse_since_window
+from legion.worker import pi_policy
 from legion.worker.adapters import WorkerMode, WorkerProvider
 from legion.worker.runner import WorkerRunResult, run_worker
 
@@ -51,12 +54,15 @@ _MAX_ERROR_DIAGNOSTIC_BYTES = 512
 
 _WORKER_PROVIDER_MAP: dict[WorkerProvider, tuple[Provider, str]] = {
     "prime": (Provider.PRIME, "prime-agent"),
+    "pi": (Provider.OPENROUTER, "pi-runner"),
     "codex": (Provider.OPENAI, "codex"),
     "agy": (Provider.GOOGLE, "agy"),
 }
 
 
 def _default_worker_model(provider: WorkerProvider, routed_model: str) -> str | None:
+    if provider == "pi":
+        return routed_model
     if provider == "codex":
         return routed_model.removeprefix("openai/")
     if provider == "agy":
@@ -394,6 +400,89 @@ class LegionService:
 
         warnings: list[str] = []
 
+        # Legacy callers explicitly classify via sensitivity. Pi requires a separate public grant.
+        privacy = request.privacy or (
+            Privacy.PUBLIC
+            if request.pi_model is None and norm_sensitivity is Sensitivity.NONSENSITIVE
+            else Privacy.PRIVATE
+        )
+        if norm_sensitivity is Sensitivity.LOCAL_ONLY:
+            privacy = Privacy.LOCAL_ONLY
+        elif norm_sensitivity is Sensitivity.IN_HOUSE and privacy is Privacy.PUBLIC:
+            privacy = Privacy.PRIVATE
+        repo = Path(request.repo) if request.repo else None
+        privacy = self._config.effective_privacy(privacy, repo)
+        if request.parent_dispatch_id:
+            parent = self._store.get_dispatch(dispatch_id=request.parent_dispatch_id)
+            if parent.campaign_id != request.campaign_id or parent.privacy is None:
+                raise InvalidInputError("Unverified parent dispatch")
+            privacy = max(privacy, parent.privacy, key=list(Privacy).index)
+        explicit_privacy = request.privacy is not None
+        request = replace(
+            request, privacy=privacy, kind=norm_kind, sensitivity=norm_sensitivity, assurance_tier=norm_tier
+        )
+        if request.pi_model is not None:
+            if (
+                privacy in {Privacy.RESTRICTED, Privacy.LOCAL_ONLY}
+                or norm_sensitivity is not Sensitivity.NONSENSITIVE
+            ):
+                raise NoEligibleProviderError("privacy_ineligible: Pi requires nonsensitive scope")
+            if privacy is Privacy.PRIVATE and not self._config.pi_private:
+                raise NoEligibleProviderError("privacy_ineligible: no current private approval")
+            if norm_kind not in {TaskKind.IMPLEMENTATION, TaskKind.CODE_REVIEW, TaskKind.TEST_DESIGN}:
+                raise NoEligibleProviderError("unsupported Pi task kind")
+            if norm_kind is TaskKind.CODE_REVIEW and request.author_provider in {None, Provider.OPENROUTER}:
+                raise NoEligibleProviderError("Pi review requires an independent author provider")
+            if request.pi_model == "auto":
+                rows = pi_policy.inspect_models(privacy, policy=self._config.pi_private)
+                available = [r for r in rows if r["eligible"] and r["role"] != "legion_pi_particle"]
+                if not available:
+                    raise NoEligibleProviderError("no_free_endpoint: no eligible endpoint")
+                model = pi_policy.resolve_model(available[0]["model"])
+            else:
+                model = pi_policy.resolve_model(request.pi_model)
+            if privacy is Privacy.PRIVATE and not pi_policy.approved(model, self._config.pi_private):
+                raise NoEligibleProviderError("privacy_ineligible: endpoint lacks current approval")
+            resolution = ModelResolution(
+                role=model.role,
+                provider=Provider.OPENROUTER,
+                model=model.id,
+                effort=model.effort,
+                harness_alias="pi-runner",
+                catalog_revision="roles.toml@2026-12-28",
+            )
+            dispatch_id, replayed = self._store.admit_non_metered_dispatch(
+                request=request,
+                resolution=resolution,
+                clock=self._clock,
+            )
+            return RouteDecision(
+                decision="SELECTED",
+                campaign_id=request.campaign_id,
+                task_id=request.task_id,
+                attempt_id=request.attempt_id,
+                lease_id=None,
+                lease_replayed=replayed,
+                selected=resolution,
+                selected_score=None,
+                selected_pace_ratio=None,
+                candidates={},
+                warnings=(),
+                dispatch_id=dispatch_id,
+            )
+        if privacy is Privacy.PRIVATE and (
+            norm_sensitivity is Sensitivity.NONSENSITIVE
+            or request.parent_dispatch_id
+            or explicit_privacy
+            or self._config.privacy_default
+            or self._config.privacy_paths
+        ):
+            raise NoEligibleProviderError("privacy_ineligible: external workers lack verified approval")
+        if privacy is Privacy.LOCAL_ONLY:
+            norm_sensitivity = Sensitivity.LOCAL_ONLY
+        elif privacy is Privacy.RESTRICTED:
+            raise NoEligibleProviderError("privacy_ineligible: no approved restricted infrastructure")
+
         # Non-metered fast paths: never poll cloud providers on local_only or eligible PRIME-first.
         if norm_sensitivity is Sensitivity.LOCAL_ONLY:
             if requires_cross_provider(norm_kind, norm_tier) and request.author_provider is Provider.LOCAL:
@@ -413,21 +502,8 @@ class LegionService:
                     ),
                 )
             resolution = self._config.resolve_model(Provider.LOCAL, norm_kind, norm_tier)
-            norm_req = RouteRequest(
-                campaign_id=request.campaign_id,
-                task_id=request.task_id,
-                attempt_id=request.attempt_id,
-                kind=norm_kind,
-                sensitivity=norm_sensitivity,
-                assurance_tier=norm_tier,
-                author_provider=request.author_provider,
-                allow_prime=request.allow_prime,
-                lease_ttl_sec=request.lease_ttl_sec,
-                refresh=request.refresh,
-                dry_run=request.dry_run,
-            )
             dispatch_id, replayed = self._store.admit_non_metered_dispatch(
-                request=norm_req,
+                request=replace(request, sensitivity=norm_sensitivity),
                 resolution=resolution,
                 clock=self._clock,
             )
@@ -452,21 +528,8 @@ class LegionService:
             and request.allow_prime
         ):
             resolution = self._config.resolve_model(Provider.PRIME, norm_kind, norm_tier)
-            norm_req = RouteRequest(
-                campaign_id=request.campaign_id,
-                task_id=request.task_id,
-                attempt_id=request.attempt_id,
-                kind=norm_kind,
-                sensitivity=norm_sensitivity,
-                assurance_tier=norm_tier,
-                author_provider=request.author_provider,
-                allow_prime=request.allow_prime,
-                lease_ttl_sec=request.lease_ttl_sec,
-                refresh=request.refresh,
-                dry_run=request.dry_run,
-            )
             dispatch_id, replayed = self._store.admit_non_metered_dispatch(
-                request=norm_req,
+                request=replace(request, sensitivity=norm_sensitivity),
                 resolution=resolution,
                 clock=self._clock,
             )
@@ -509,21 +572,14 @@ class LegionService:
         )
         warnings.extend(quota_res.warnings)
 
-        norm_req = RouteRequest(
-            campaign_id=request.campaign_id,
-            task_id=request.task_id,
-            attempt_id=request.attempt_id,
+        norm_req = replace(
+            request,
             kind=norm_kind,
             sensitivity=norm_sensitivity,
             assurance_tier=norm_tier,
-            author_provider=request.author_provider,
             est_tokens=est_tokens,
             est_5h_bps=req_5h_bps,
             est_wk_bps=req_wk_bps,
-            allow_prime=request.allow_prime,
-            lease_ttl_sec=request.lease_ttl_sec,
-            refresh=request.refresh,
-            dry_run=request.dry_run,
         )
 
         winner, lease, dispatch_id, replayed, evaluations = self._store.admit_route_atomically(
@@ -606,6 +662,14 @@ class LegionService:
             raise InvalidInputError(f"cwd does not exist or is not a directory: {cwd}")
 
         target_disp = self._store.get_dispatch(dispatch_id=dispatch_id, lease_id=lease_id)
+        if (
+            target_disp.privacy
+            and self._config.effective_privacy(target_disp.privacy, cwd or Path.cwd())
+            is not target_disp.privacy
+        ):
+            raise InvalidInputError("privacy_ineligible: execution policy changed")
+        if target_disp.provider is Provider.OPENROUTER:
+            raise InvalidInputError("Pi dispatches require worker run")
         allowed_bins = self._config.allowed_binaries_for(target_disp.provider)
         cmd_basename = Path(cmd[0]).name
 
@@ -826,6 +890,7 @@ class LegionService:
         dispatch_id: str | None = None,
         lease_id: str | None = None,
         owned_paths: Sequence[str] = (),
+        read_paths: Sequence[str] = (),
         locked_test_paths: Sequence[str] = (),
         model: str | None = None,
         effort: str | None = None,
@@ -850,6 +915,27 @@ class LegionService:
                 f"provider {existing.provider.value!r}"
             )
 
+        if (
+            existing.privacy
+            and self._config.effective_privacy(existing.privacy, repo_root) is not existing.privacy
+        ):
+            raise InvalidInputError("privacy_ineligible: execution policy changed")
+        if provider == "pi":
+            if existing.privacy not in {Privacy.PUBLIC, Privacy.PRIVATE}:
+                raise InvalidInputError("privacy_ineligible: execution policy changed")
+            if model not in (None, existing.model) or effort not in (None, existing.effort):
+                raise InvalidInputError("Pi must use the routed model and effort")
+            if (mode == "review") != (existing.kind is TaskKind.CODE_REVIEW):
+                raise InvalidInputError("Pi worker mode does not match dispatch kind")
+            if (
+                existing.harness_alias != binary_name
+                or existing.role != pi_policy.resolve_model(existing.model).role
+            ):
+                raise InvalidInputError("Invalid Pi dispatch binding")
+            if not dispatch_id or (mode == "implement" and (not owned_paths or not gate_cmd)):
+                raise InvalidInputError("Pi implementation needs a dispatch, ownership and a trusted gate")
+        elif read_paths:
+            raise InvalidInputError("--read is only for Pi")
         allowed_bins = self._config.exec_allowed_binaries.get(existing.provider, ())
         claimed_disp, lease_rec = self._store.claim_dispatch_for_exec(
             dispatch_id=dispatch_id,
@@ -887,6 +973,10 @@ class LegionService:
                 mode=mode,
                 task=task,
                 owned_paths=owned_paths,
+                read_paths=read_paths,
+                pi_config=self._config if provider == "pi" else None,
+                pi_task_id=claimed_disp.task_id,
+                pi_privacy=claimed_disp.privacy or Privacy.PRIVATE,
                 locked_test_paths=locked_test_paths,
                 model=resolved_model,
                 effort=resolved_effort,
