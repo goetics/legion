@@ -1,32 +1,88 @@
 import fs from "node:fs";
-import path from "node:path";
+import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 
 const limit = 32768;
 const decoder = new TextDecoder("utf-8", { fatal: true });
 
-function checkedFile(file, create = false) {
-  if (typeof file !== "string" || !file || file.includes("\\") || file.split("/").some(p => !p || p.startsWith("."))) {
-    throw Error("invalid_path");
-  }
-  let current = ".";
-  for (const part of file.split("/")) {
-    current = path.join(current, part);
-    const stat = fs.lstatSync(current, { throwIfNoEntry: false });
-    if (!stat && create && current === file) return false;
-    if (!stat || stat.isSymbolicLink()) throw Error("invalid_path");
-    if (current === file && (!stat.isFile() || stat.nlink !== 1 || stat.size > limit)) {
-      throw Error("invalid_file");
+const { O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_WRONLY, O_CREAT, O_EXCL } = fs.constants;
+
+// Linux provides descriptor-relative paths through procfs. Hold each parent
+// open until the next component is pinned, including across an edit's rename.
+function inParent(file, operation) {
+  if (typeof file !== "string" || file.includes("\\")) throw Error("invalid_path");
+  const parts = file.split("/");
+  if (parts.some(part => !part || part.startsWith("."))) throw Error("invalid_path");
+  const name = parts.pop();
+  const flags = O_RDONLY | O_NOFOLLOW | O_DIRECTORY;
+  let dir = fs.openSync(".", flags);
+  try {
+    for (const part of parts) {
+      const next = fs.openSync(`/proc/self/fd/${dir}/${part}`, flags);
+      fs.closeSync(dir);
+      dir = next;
     }
+    return operation(`/proc/self/fd/${dir}/${name}`, `/proc/self/fd/${dir}`);
+  } finally {
+    fs.closeSync(dir);
   }
-  return true;
+}
+
+function readFile(target) {
+  const fd = fs.openSync(target, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > limit) throw Error("invalid_file");
+    const buffer = Buffer.alloc(limit + 1);
+    let size = 0;
+    while (size < buffer.length) {
+      const count = fs.readSync(fd, buffer, size, buffer.length - size, null);
+      if (!count) break;
+      size += count;
+    }
+    const bytes = buffer.subarray(0, size);
+    if (size > limit || bytes.includes(0)) throw Error("invalid_file");
+    return { text: decoder.decode(bytes), stat };
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function read(file) {
-  checkedFile(file);
-  const bytes = fs.readFileSync(file, { flag: fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW });
-  if (bytes.length > limit || bytes.includes(0)) throw Error("invalid_file");
-  return decoder.decode(bytes);
+  return inParent(file, target => readFile(target).text);
+}
+
+function writeNew(target, text, mode = 0o644) {
+  if (Buffer.byteLength(text) > limit || text.includes("\0")) throw Error("invalid_file");
+  const fd = fs.openSync(target, O_WRONLY | O_NOFOLLOW | O_CREAT | O_EXCL, mode);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1) throw Error("invalid_file");
+    fs.writeFileSync(fd, text);
+  } catch (error) {
+    fs.unlinkSync(target);
+    throw error;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function edit(file, old, value) {
+  inParent(file, (target, dir) => {
+    const {text, stat} = readFile(target);
+    if (text.indexOf(old) < 0 || text.indexOf(old) !== text.lastIndexOf(old)) throw Error();
+    const temp = `${dir}/.pi-${randomUUID()}`;
+    // Replace the directory entry instead of truncating a possibly linked inode.
+    writeNew(temp, text.replace(old, () => value), stat.mode & 0o777);
+    try {
+      const current = fs.lstatSync(target);
+      if (current.dev !== stat.dev || current.ino !== stat.ino || current.nlink !== 1) throw Error();
+      fs.renameSync(temp, target);
+    } catch (error) {
+      fs.unlinkSync(temp);
+      throw error;
+    }
+  });
 }
 
 export function instructions(options) {
@@ -73,7 +129,8 @@ export function verify(gate) {
 }
 
 export function tools(options, stats) {
-  const readable = new Set(options.readable.filter(file => fs.existsSync(file)));
+  const exists = file => inParent(file, target => fs.lstatSync(target, {throwIfNoEntry: false}) !== undefined);
+  const readable = new Set(options.readable.filter(exists));
   const owned = new Set(options.owned);
   const loaded = new Set();
   const list = [];
@@ -85,21 +142,17 @@ export function tools(options, stats) {
       return content;
     }));
   }
-  if ([...owned].some(file => fs.existsSync(file))) {
+  if ([...owned].some(file => exists(file))) {
     list.push(tool("edit", "Replace one exact match in a read file.", ["path", "old", "new"], ({ path, old, new: value }) => {
       if (!owned.has(path) || !loaded.has(path) || !old) throw Error();
-      const text = read(path);
-      if (text.indexOf(old) < 0 || text.indexOf(old) !== text.lastIndexOf(old)) throw Error();
-      const updated = text.replace(old, () => value);
-      if (Buffer.byteLength(updated) > limit || updated.includes("\0")) throw Error();
-      fs.writeFileSync(path, updated, { flag: fs.constants.O_WRONLY | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW });
+      edit(path, old, value);
       return "Edited";
     }));
   }
-  if ([...owned].some(file => !fs.existsSync(file))) {
+  if ([...owned].some(file => !exists(file))) {
     list.push(tool("write", "Create a missing owned file.", ["path", "text"], ({ path, text }) => {
-      if (!owned.has(path) || checkedFile(path, true) || Buffer.byteLength(text) > limit || text.includes("\0")) throw Error();
-      fs.writeFileSync(path, text, { flag: "wx" });
+      if (!owned.has(path)) throw Error();
+      inParent(path, target => writeNew(target, text));
       return "Created";
     }));
   }
