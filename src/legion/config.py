@@ -240,6 +240,7 @@ class LegionConfig:
 
     privacy_default: Privacy | None = None
     privacy_paths: dict[Path, Privacy] = field(default_factory=dict)
+    pi_auth: Literal["legion", "pi"] = "legion"
     pi_private: dict[str, Any] = field(default_factory=dict)
     pi_context: int = 65536
     pi_max_tokens: int = 8192
@@ -472,8 +473,12 @@ def load_config(path: Path | None = None) -> LegionConfig:
             or set(privacy) - {"default", "workspaces", "repositories"}
         ):
             raise ConfigError("Invalid privacy configuration")
-        if set(pi) - {"context", "max_tokens", "private"} or not isinstance(pi.get("private", {}), dict):
+        if set(pi) - {"auth", "context", "max_tokens", "private"} or not isinstance(
+            pi.get("private", {}), dict
+        ):
             raise ConfigError("Invalid Pi configuration")
+        if pi.get("auth", "legion") not in ("legion", "pi"):
+            raise ConfigError("Pi auth must be legion or pi")
     except (AttributeError, TypeError, ValueError) as exc:
         raise ConfigError("Invalid privacy or Pi configuration") from exc
 
@@ -493,6 +498,7 @@ def load_config(path: Path | None = None) -> LegionConfig:
     return LegionConfig(
         privacy_default=default,
         privacy_paths=paths,
+        pi_auth=pi.get("auth", "legion"),
         pi_private=pi.get("private", {}),
         pi_context=_get_positive_int(pi, "context", 65536, minimum=1024),
         pi_max_tokens=_get_positive_int(pi, "max_tokens", 8192, minimum=1),

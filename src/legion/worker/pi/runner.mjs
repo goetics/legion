@@ -91,6 +91,7 @@ export async function run(options, send = fetch) {
         headers: { Authorization: "Bearer " + options.key }, redirect: "error", signal: AbortSignal.timeout(8000),
       });
       if (!response.ok) {
+        stats.http_status = response.status;
         fail(errors[response.status] ?? "quota_unavailable");
         return stats;
       }

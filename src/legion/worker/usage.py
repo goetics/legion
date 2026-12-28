@@ -278,13 +278,15 @@ def parse_worker_output(provider: WorkerProvider, stdout_text: str) -> ParsedWor
             if not isinstance(result, dict) or result.get("runner") != "pi-runner":
                 return ParsedWorkerOutput(None, None)
             raw = result.pop("usage")
+            if not isinstance(raw, dict):
+                return ParsedWorkerOutput(None, None)
             usage = WorkerUsage(
-                input_tokens=_opt_non_neg_int(raw["input_tokens"]),
-                output_tokens=_opt_non_neg_int(raw["output_tokens"]),
-                cached_input_tokens=_opt_non_neg_int(raw["cached_input_tokens"]),
-                reasoning_tokens=_opt_non_neg_int(raw["reasoning_tokens"]),
-                total_tokens=_opt_non_neg_int(raw["total_tokens"]),
-                cost_usd=_opt_non_neg_float(raw["cost_usd"]),
+                input_tokens=_opt_non_neg_int(raw.get("input_tokens")),
+                output_tokens=_opt_non_neg_int(raw.get("output_tokens")),
+                cached_input_tokens=_opt_non_neg_int(raw.get("cached_input_tokens")),
+                reasoning_tokens=_opt_non_neg_int(raw.get("reasoning_tokens")),
+                total_tokens=_opt_non_neg_int(raw.get("total_tokens")),
+                cost_usd=_opt_non_neg_float(raw.get("cost_usd")),
             )
             return ParsedWorkerOutput(usage if usage.has_tokens else None, None, result)
         except (ValueError, TypeError, KeyError):

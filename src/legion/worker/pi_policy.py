@@ -2,6 +2,8 @@
 
 import http.client
 import json
+import shutil
+import subprocess
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
@@ -205,6 +207,38 @@ def inspect_models(
     return results
 
 
+def pi_auth(job_dir: Path) -> str | None:
+    """Use Pi's read-only auth command outside the repository. Keep its output in memory."""
+    binary = shutil.which("pi")
+    if not binary or not Path(binary).is_absolute():
+        return None
+    try:
+        result = subprocess.run(
+            [binary, "auth", "check", "--provider", "openrouter", "--no-refresh", "--json", "--credentials"],
+            cwd=job_dir,
+            env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin"},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        if result.returncode:
+            return None
+        data = json.loads(result.stdout)
+        key = data["credentials"]
+        if (
+            data["provider"] == "openrouter"
+            and data["status"] == "ready"
+            and isinstance(key, str)
+            and key.strip()
+        ):
+            return key.strip()
+    except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError):
+        return None
+    return None
+
+
 def prepare(
     *,
     config: LegionConfig,
@@ -265,7 +299,12 @@ def prepare(
         return {}, "catalog_unavailable"
     if error:
         return {}, error
-    key = load_secret_env(("LEGION_OPENROUTER_API_KEY", "OPENROUTER_API_KEY"))
+    if config.pi_auth == "pi":
+        key = pi_auth(job_dir)
+        if not key:
+            return {}, "pi_auth_unavailable"
+    else:
+        key = load_secret_env(("LEGION_OPENROUTER_API_KEY", "OPENROUTER_API_KEY"))
     if not key:
         return {}, "missing_api_key"
     return {

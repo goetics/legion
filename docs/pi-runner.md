@@ -24,7 +24,14 @@ node --no-warnings tests/pi/overhead.mjs "$stock/node_modules/@earendil-works/pi
 
 ## Dispatch
 
-Supply `OPENROUTER_API_KEY` or `LEGION_OPENROUTER_API_KEY` through the existing Legion environment or private secrets file. The runner gets the key via stdin. Interactive Pi auth, personal configuration, extensions, skills, MCP, session history and compaction are absent.
+Supply `OPENROUTER_API_KEY` or `LEGION_OPENROUTER_API_KEY` through the existing Legion environment or private secrets file. The runner gets the key via stdin. The SDK runs without interactive settings, extensions, skills, MCP, session history or compaction.
+
+To reuse an existing Pi 1.12.0 login, set `auth = "pi"` under `[pi]`. This explicitly selects Pi's read-only auth command outside the worktree. It resolves only OpenRouter, disables refresh and passes the result through a private pipe. It never falls back to another account. Check local readiness with `pi auth check --provider openrouter --no-refresh`. The authenticated `/key` preflight checks server acceptance before any prompt leaves the machine. A ready local login can still fail server authentication. If that happens, reauthenticate with `pi auth login openrouter` or use the Legion credential source.
+
+```toml
+[pi]
+auth = "pi"
+```
 
 ```sh
 uv run --no-sync legion worker models --privacy public --json
@@ -120,7 +127,7 @@ The second command spends up to five Pi requests on a synthetic fixture. Start w
 | Minimal | 110 | 711 | 239 |
 | Minimal with selective verification instruction | 110 | 711 | 251 |
 
-The comparison uses a synthetic task and one repository instruction. Stock sizes depend on installed paths. The minimal wire payload reduced input bytes by 73% with tools held constant. The synthetic replay used four requests, three tools and one successful gate. The full dispatch fixture used three requests, two tools, verified the edit and extracted a patch. Fixture usage values test accounting. No live quality, latency or cost estimates follow from these runs.
+The comparison uses a synthetic task and one repository instruction. Stock sizes depend on installed paths. The minimal wire payload reduced input bytes by 73% with tools held constant. The synthetic replay used four requests, three tools and one successful gate. The full dispatch fixture used three requests, two tools, verified the edit and extracted a patch. Fixture usage values test accounting. The live synthetic pilot stopped at OpenRouter authentication before inference. No live quality, latency or cost estimates are available.
 
 ## Additional providers
 
@@ -128,4 +135,4 @@ The provider seam is the Pi AI provider factory, explicit model registry, prefli
 
 [Groq](https://console.groq.com/docs/your-data) supports account ZDR for both GPT-OSS 120B and Qwen 3.8 27B. Pi 1.12.0 includes `groqProvider` with `GROQ_API_KEY`. The integration needs an independently verified free-only account or explicit billing authorization, authenticated model availability, 10 RPM, 100 requests/day and token ceilings. [Prompt caching](https://console.groq.com/docs/prompt-caching) lists GPT-OSS 120B with two-hour idle expiry. Confirm its ZDR interaction before private use. Qwen is the first candidate. No per-request free price ceiling was verified.
 
-[OpenCode](https://opencode.ai/docs/console/models/) confirms ZDR and no training for `deepseek-v4.1-flash-free` and `hy4-flash-free`. Free chat requires OpenCode itself. An independent OpenCode adapter would need explicit client authorization, local session controls, tool isolation and separate quota enforcement. Pi does not impersonate that client.
+[OpenCode](https://opencode.ai/docs/console/models/) confirms ZDR and no training for `deepseek-v4.1-flash-free` and `hy4-flash-free`. Free chat requires OpenCode itself. Its privacy table excludes NVIDIA trials and Flint from private use. Batch requests and results can persist for about 30 days even when chat has ZDR. An independent OpenCode adapter would need explicit client authorization, local session controls, tool isolation and separate quota enforcement. Pi does not impersonate that client.
