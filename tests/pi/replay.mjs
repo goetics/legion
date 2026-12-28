@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
+import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { run } from "../../src/legion/worker/pi/runner.mjs";
 import { Quota } from "../../src/legion/worker/pi/quota.mjs";
@@ -28,14 +29,29 @@ function stream(delta, reason = "stop", extra = {}) {
   return new Response("data: " + JSON.stringify(event) + "\n\ndata: [DONE]\n\n",
     { headers: { "content-type": "text/event-stream" } });
 }
-const call = (name, args) => stream({ tool_calls: [{ index: 0, id: "c" + name, type: "function",
-  function: { name, arguments: typeof args === "string" ? args : JSON.stringify(args) } }] }, "tool_calls");
+const call = (name, args, model = config.model.id) => stream({ tool_calls: [{ index: 0, id: "c" + name, type: "function",
+  function: { name, arguments: typeof args === "string" ? args : JSON.stringify(args) } }] }, "tool_calls", {model});
 const done = () => stream({ content: "Updated." });
 
 async function replay(responses, overrides = {}) {
   const bodies = [];
   const stats = await run({ ...config, ...overrides }, async (url, init) => {
+    if (url.endsWith("/key")) {
+      assert.equal(init.method, "GET");
+      assert.equal(init.headers.Authorization, "Bearer " + config.key);
+      return overrides.account ?? Response.json({data:{free_model_daily_requests: {remaining: 20}}});
+    }
+    if (url.endsWith("/endpoints/zdr")) {
+      assert.equal(init.headers?.Authorization, undefined);
+      return Response.json({data:[{
+        tag: "decart/fp4", model_id: "z-ai/glm-5.3:free", safety_retention: overrides.unsafeAfter === bodies.length,
+        supports_implicit_caching: false, status: 0, pricing: {prompt: "0", completion: "0"},
+        context_length: 1048576, max_completion_tokens: 943718,
+        supported_parameters: ["tools", "max_tokens", "temperature", "top_p", "reasoning", "reasoning_effort"],
+      }]});
+    }
     bodies.push(JSON.parse(init.body));
+    if (overrides.db === "cancel.db") process.emit("SIGTERM");
     return responses.shift();
   });
   assert.equal(JSON.stringify(stats).includes(config.key), false);
@@ -44,6 +60,16 @@ async function replay(responses, overrides = {}) {
 }
 
 try {
+  for (const [account, error] of [
+    [new Response("{}", {status: 401}), "authentication"],
+    [Response.json({data: {free_model_daily_requests: {remaining: 0}}}), "daily_quota"],
+    [Response.json({}), "quota_unavailable"],
+  ]) {
+    const result = await replay([], {account});
+    assert.equal(result.stats.error, error);
+    assert.equal(result.stats.requests, 0);
+    assert.equal(result.bodies.length, 0);
+  }
   const {stats, bodies} = await replay([
     call("read", {path: "a.py"}), call("edit", {path: "a.py", old: "1", new: "2"}),
     call("verify", {}), done(),
@@ -80,9 +106,13 @@ try {
     assert.equal(result.stats.error, failure);
     assert.equal(fs.existsSync("new.py"), false);
   }
+  const privateOptions = {
+    ...review, private: true, approvalExpiry: new Date(Date.now() + 86400000).toISOString(),
+    model: {id: "z-ai/glm-5.3:free", tag: "decart/fp4", effort: "low", reasoning: "effort",
+      context: 1048576, max_output: 943718},
+  };
   const privateResult = await replay([new Response("{}", {status: 503}), stream({content:"Done"}, "stop", {model:"z-ai/glm-5.3:free"})], {
-    ...review, report: "private.txt", private: true,
-    model: { id: "z-ai/glm-5.3:free", tag: "decart/fp4", effort: "low", reasoning: "effort" },
+    ...privateOptions, report: "private.txt",
   });
   assert.equal(privateResult.stats.error, null);
   assert.equal(privateResult.bodies.length, 2);
@@ -93,6 +123,29 @@ try {
     assert.deepEqual(body.provider.only, ["decart/fp4"]);
     assert.equal(body.provider.max_price.prompt, "0");
   }
+  for (const first of [
+    call("read", {path: "a.py"}, "z-ai/glm-5.3:free"),
+    new Response("{}", {status: 503}),
+  ]) {
+    const result = await replay([first, done()], {
+      ...privateOptions, db: "privacy.db", unsafeAfter: 1, report: "denied.txt",
+    });
+    assert.equal(result.stats.error, "privacy_ineligible");
+    assert.equal(result.stats.requests, 1);
+    assert.equal(result.bodies.length, 1);
+    assert.equal(fs.existsSync("denied.txt"), false);
+  }
+  const expired = await replay([done()], {...privateOptions, approvalExpiry: "2000-01-01"});
+  assert.equal(expired.stats.error, "privacy_ineligible");
+  assert.equal(expired.stats.requests, 0);
+  const stale = await replay([new Response("{}", {status: 503}), stream({content: "partial"}, null)],
+    {...review, db: "stale.db"});
+  assert.equal(stale.stats.error, "incomplete_stream");
+  assert.equal(stale.stats.http_status, undefined);
+  const failed = await replay([done()], {...config, report: "failed.txt", gate: "false", db: "failed.db"});
+  assert.equal(failed.stats.error, "verification_failed");
+  assert.equal(failed.stats.verified, false);
+  assert.equal(fs.existsSync("failed.txt"), false);
   const recovered = await replay([
     call("verify", {}), call("read", {path: "a.py"}),
     call("edit", {path: "a.py", old: "2", new: "3"}), call("verify", {}), done(),
@@ -125,6 +178,12 @@ try {
   assert.equal(zeroTools.stats.error, null);
   assert.equal(zeroTools.bodies[0].tools, undefined);
   assert.equal((await replay([done()], {...review, context: 1024})).stats.error, "context_overflow");
+  const interrupted = await replay([new Response("{}", {status: 503}), done()], {
+    ...review, db: "cancel.db", report: "cancelled.txt",
+  });
+  assert.equal(interrupted.stats.error, "cancelled");
+  assert.equal(interrupted.stats.requests, 1);
+  assert.equal(fs.existsSync("cancelled.txt"), false);
   const retry = await replay([new Response("{}", {status: 503}), done()], review);
   assert.equal(retry.stats.error, null);
   assert.equal(retry.stats.retries, 1);
@@ -134,6 +193,14 @@ try {
   assert.equal(rate.stats.error, "rate_limited");
   assert.equal(rate.stats.retry_after_ms, 30000);
   assert.equal((await replay([done()], review)).stats.error, "cooldown");
+  const other = spawnSync(process.execPath, ["--no-warnings", "--input-type=module", "-e", `
+    import { Quota } from "${new URL("../../src/legion/worker/pi/quota.mjs", import.meta.url)}";
+    const quota = new Quota("review.sqlite3");
+    try { quota.reserve(); } catch (error) { console.log(error.message); }
+    quota.close();
+  `], {encoding: "utf8", timeout: 5000});
+  assert.equal(other.status, 0);
+  assert.equal(other.stdout.trim(), "cooldown");
   assert.equal(fs.readFileSync("locked.py", "utf8"), "locked\n");
   let now = 100000000;
   const a = new Quota("limits.db", () => now);

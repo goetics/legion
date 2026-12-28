@@ -7,10 +7,31 @@ const calls = [
   { name: "read", arguments: { path: "a.py" } },
   { name: "edit", arguments: { path: "a.py", old: "x = 1", new: "x = 2" } },
 ];
-const stats = await run(options, async (_url, init) => {
+const stats = await run(options, async (url, init) => {
+  if (url.endsWith("/key")) return Response.json({data: {}});
+  if (url.endsWith("/endpoints/zdr")) {
+    if (init.headers?.Authorization || init.body) throw Error("metadata disclosure");
+    return Response.json({data: [{
+      model_id: options.model.id, tag: options.model.tag, status: 0,
+      supports_implicit_caching: false, safety_retention: false,
+      pricing: {prompt: "0", completion: "0"},
+      context_length: options.model.context, max_completion_tokens: options.model.max_output,
+      supported_parameters: ["tools", "max_tokens", "reasoning", "temperature", "top_p", "reasoning_effort"],
+    }]});
+  }
+  if (options.taskId === "cancel") {
+    fs.appendFileSync("requests", "one\n");
+    fs.writeFileSync("ready", String(process.pid));
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    return new Response("{}", {status: 503});
+  }
   const body = JSON.parse(init.body);
   if (body.model !== options.model.id || !body.messages[0].content.includes("Avoid changing tests.")) {
     throw Error("bad request");
+  }
+  if (options.private && (body.provider.zdr !== true || body.provider.data_collection !== "deny" ||
+      body.provider.allow_fallbacks !== false || body.provider.only[0] !== options.model.tag)) {
+    throw Error("privacy policy failed");
   }
   const call = calls.shift();
   const delta = call ? {tool_calls: [{index: 0, id: call.name, type: "function",

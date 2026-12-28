@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as sleep } from "node:timers/promises";
 
 const minute = 60000;
 const day = 86400000;
@@ -53,6 +54,27 @@ function retryAfter(value) {
   return Number.isFinite(delay) ? Math.max(0, delay) : day;
 }
 
+async function verifyPrivateEndpoint(options, send, signal) {
+  const model = options.model;
+  if (!(Date.parse(options.approvalExpiry) > Date.now())) return false;
+  const response = await send("https://openrouter.ai/api/v1/endpoints/zdr", {
+    method: "GET", redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(8000)].filter(Boolean)),
+  });
+  if (!response.ok) return false;
+  const {data} = await response.json();
+  return Array.isArray(data) && data.some(row =>
+    row.model_id === model.id && row.tag === model.tag && row.status === 0 &&
+    row.safety_retention === false && row.supports_implicit_caching === false &&
+    Number.isSafeInteger(row.context_length) && row.context_length >= model.context &&
+    Number.isSafeInteger(row.max_completion_tokens) && row.max_completion_tokens >= model.max_output &&
+    Array.isArray(row.supported_parameters) &&
+    ["tools", "max_tokens", "temperature", "top_p", "reasoning", "reasoning_effort"]
+      .every(field => row.supported_parameters.includes(field)) &&
+    row.pricing?.prompt != null && row.pricing?.completion != null &&
+    Object.values(row.pricing).every(value => ["0", "0.0"].includes(String(value)))
+  );
+}
+
 export function transport(options, stats, quota, send = fetch) {
   let reservation;
   const release = (delay = 0) => {
@@ -64,13 +86,24 @@ export function transport(options, stats, quota, send = fetch) {
       throw Error("invalid_endpoint");
     }
     for (let attempt = 0; ; attempt++) {
-      if (init.signal?.aborted) throw Error("cancelled");
+      if (init.signal?.aborted || stats.error === "cancelled") throw Error("cancelled");
+      if (options.private) {
+        const permitted = await verifyPrivateEndpoint(options, send, init.signal).catch(() => false);
+        if (init.signal?.aborted || stats.error === "cancelled") throw Error("cancelled");
+        if (!permitted) {
+          stats.error = "privacy_ineligible";
+          throw Error(stats.error);
+        }
+      }
       reservation = quota.reserve();
       stats.requests++;
       const response = await send(url, {
         ...init, redirect: "error", signal: AbortSignal.any([init.signal, AbortSignal.timeout(90000)].filter(Boolean)),
       });
-      if (response.ok) return response;
+      if (response.ok) {
+        delete stats.http_status;
+        return response;
+      }
       const status = response.status;
       stats.http_status = status;
       const delay = retryAfter(response.headers.get("retry-after"));
@@ -86,7 +119,7 @@ export function transport(options, stats, quota, send = fetch) {
       }
       release();
       await response.body?.cancel();
-      await new Promise(resolve => setTimeout(resolve, delay + 500 * 2 ** attempt + Math.random() * 250));
+      await sleep(delay + 500 * 2 ** attempt + Math.random() * 250, undefined, { signal: init.signal });
       stats.retries++;
     }
   }

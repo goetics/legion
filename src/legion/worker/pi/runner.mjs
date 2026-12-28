@@ -80,36 +80,48 @@ export async function run(options, send = fetch) {
   }
   const quota = new Quota(options.db);
   const io = transport(options, stats, quota, send);
+  let agent;
+  const cancel = () => {
+    stats.error = "cancelled";
+    agent?.abort();
+  };
+  process.once("SIGTERM", cancel);
+  process.once("SIGINT", cancel);
   let finalText;
   let raw;
   let partial;
   let invalid;
   const fail = code => { stats.error ??= code; };
   try {
-    if (send === fetch) {
-      const response = await fetch("https://openrouter.ai/api/v1/key", {
-        headers: { Authorization: "Bearer " + options.key }, redirect: "error", signal: AbortSignal.timeout(8000),
-      });
-      if (!response.ok) {
-        stats.http_status = response.status;
-        fail(errors[response.status] ?? "quota_unavailable");
+    const response = await send("https://openrouter.ai/api/v1/key", {
+      method: "GET",
+      headers: { Authorization: "Bearer " + options.key }, redirect: "error", signal: AbortSignal.timeout(8000),
+    });
+    if (!response.ok) {
+      stats.http_status = response.status;
+      fail(errors[response.status] ?? "quota_unavailable");
+      return stats;
+    }
+    const account = (await response.json()).data;
+    if (!account || typeof account !== "object" || Array.isArray(account)) {
+      fail("quota_unavailable");
+      return stats;
+    }
+    const daily = account.free_model_daily_requests;
+    if (Number.isSafeInteger(daily?.remaining)) {
+      stats.daily_remaining = daily.remaining;
+      if (daily.remaining <= 0) {
+        fail("daily_quota");
         return stats;
       }
-      const daily = (await response.json()).data?.free_model_daily_requests;
-      if (Number.isSafeInteger(daily?.remaining)) {
-        stats.daily_remaining = daily.remaining;
-        if (daily.remaining <= 0) {
-          fail("daily_quota");
-          return stats;
-        }
-        options.turns = Math.min(options.turns, daily.remaining);
-      }
+      options.turns = Math.min(options.turns, daily.remaining);
     }
     const context = instructions(options);
     const system = "Follow repository instructions. Verify changes and report unresolved issues.";
     const extra = options.readable.filter(file => !options.owned.includes(file));
     const files = extra.length ? "\nOther readable files: " + extra.join(", ") : "";
-    const agent = new Agent({
+    if (stats.error) return stats;
+    agent = new Agent({
       initialState: {
         model: { ...model, contextWindow: options.context, maxTokens: options.maxTokens },
         tools: tools(options, stats),
@@ -200,6 +212,8 @@ export async function run(options, send = fetch) {
   } catch (error) {
     fail(error.name === "TimeoutError" ? "timeout" : "runner_error");
   } finally {
+    process.off("SIGTERM", cancel);
+    process.off("SIGINT", cancel);
     io.release();
     quota.close();
     stats.duration_ms = Math.round(performance.now() - start);

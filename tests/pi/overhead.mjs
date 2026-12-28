@@ -40,7 +40,8 @@ try {
     readable: ["a.py", "locked.py"], instructions: ["AGENTS.md"], gate: "true",
     context: 65536, maxTokens: 4096, turns: 1, db: "coord.sqlite3", report: "report.txt"};
   for (const [name, extra] of [["minimal", ""], ["selective", "\nVerify the gate and flag unresolved conflicts."]]) {
-    await run({...options, task: task + extra}, async (_url, init) => {
+    await run({...options, task: task + extra}, async (url, init) => {
+    if (url.endsWith("/key")) return Response.json({data: {}});
       const body = JSON.parse(init.body);
       if (name === "minimal") {
         report("stock_prompt_same_tools", {...body, messages: [{role: "system", content: stock}, body.messages[1]]});

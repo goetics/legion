@@ -2,19 +2,44 @@
 
 import json
 import os
+import signal
 import subprocess
+import sys
 import tempfile
+import time
+from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
+
 from legion.config import LegionConfig
-from legion.domain.models import Privacy, Provider, RouteRequest, Sensitivity, SystemClock, TaskKind
+from legion.domain.errors import WorktreePolicyError
+from legion.domain.models import (
+    DispatchState,
+    Privacy,
+    Provider,
+    RouteRequest,
+    Sensitivity,
+    SystemClock,
+    TaskKind,
+)
 from legion.service import LegionService
 from legion.worker import pi_policy
 from legion.worktree import extract_patch
 
 
 def main() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
+    for privacy, gate in (
+        (Privacy.PUBLIC, "python3 -c 'from a import x; assert x == 2'"),
+        (Privacy.PRIVATE, "python3 -c 'from a import x; assert x == 2'"),
+        (Privacy.PUBLIC, "false"),
+    ):
+        fixture_run(privacy, gate)
+    test_cancellation()
+
+
+def fixture_run(privacy: Privacy, gate: str, *, cancel: bool = False) -> None:
+    with tempfile.TemporaryDirectory(dir=os.environ.get("PI_FIXTURE_PARENT")) as tmp:
         root = Path(tmp)
         repo = root / "repo"
         repo.mkdir()
@@ -27,17 +52,31 @@ def main() -> None:
             ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base"],
         ):
             subprocess.run(["git", *args], cwd=repo, check=True)
-        model = pi_policy.MODELS[2]
-        service = LegionService(config=LegionConfig(), state_dir=root / "state", clock=SystemClock())
+        model = pi_policy.MODELS[-1] if privacy is Privacy.PRIVATE else pi_policy.MODELS[2]
+        policy = {
+            "model": model.id,
+            "endpoint": model.tag,
+            "verified_at": datetime.now(UTC).date().isoformat(),
+            "source": "https://example.com/fixture",
+            "no_training": True,
+            "no_improvement": True,
+            "zdr_only": True,
+            "no_logging": True,
+            "no_byok": True,
+            "accept_legal_exceptions": True,
+        }
+        service = LegionService(
+            config=LegionConfig(pi_private=policy), state_dir=root / "state", clock=SystemClock()
+        )
         decision = service.route(
             RouteRequest(
                 "fixture",
-                "fix",
+                "cancel" if cancel else "fix",
                 "1",
                 TaskKind.IMPLEMENTATION,
                 Sensitivity.NONSENSITIVE,
                 pi_model=model.id,
-                privacy=Privacy.PUBLIC,
+                privacy=privacy,
             )
         )
         assert decision.selected
@@ -47,15 +86,26 @@ def main() -> None:
         fixture = Path(__file__).with_name("dispatch.mjs").resolve()
         try:
             pi_policy.RUNNER = fixture
-            pi_policy.fetch_endpoint = lambda _: {
+            endpoint = {
                 "model_id": model.id,
                 "tag": model.tag,
                 "status": 0,
                 "context_length": model.context,
                 "max_completion_tokens": model.max_output,
                 "pricing": {"prompt": "0", "completion": "0"},
-                "supported_parameters": ["tools", "max_tokens", "reasoning", "temperature", "top_p"],
+                "supported_parameters": [
+                    "tools",
+                    "max_tokens",
+                    "reasoning",
+                    "temperature",
+                    "top_p",
+                    "reasoning_effort",
+                ],
+                "safety_retention": False,
+                "supports_implicit_caching": False,
             }
+            pi_policy.fetch_endpoint = lambda _: endpoint
+            pi_policy.public_data = lambda path: [endpoint] if path == "/endpoints/zdr" else []
             result = service.run_worker_dispatch(
                 provider="pi",
                 repo_root=repo,
@@ -64,10 +114,29 @@ def main() -> None:
                 dispatch_id=decision.dispatch_id,
                 owned_paths=["a.py"],
                 locked_test_paths=["locked.py"],
-                gate_cmd="python3 -c 'from a import x; assert x == 2'",
+                gate_cmd=gate,
                 on_zero="accept",
             )
             print(json.dumps(result.diagnostics))
+            if cancel:
+                assert result.interrupted_signal == signal.SIGTERM
+                assert result.exit_code != 0
+                assert result.diagnostics["error"] == "cancelled"
+                assert result.recorded_outcome == "CANCELLED"
+                assert not result.check_result.ok
+                assert service.get_dispatch(dispatch_id=decision.dispatch_id).state == DispatchState.CANCELLED
+                assert not Path(result.report_path).exists()
+                assert Path(result.worktree_path, "requests").read_text() == "one\n"
+                return
+            if gate == "false":
+                assert result.exit_code != 0
+                assert result.diagnostics["error"] == "verification_failed"
+                assert not result.check_result.ok
+                assert not Path(result.report_path).exists()
+                assert service.get_dispatch(dispatch_id=decision.dispatch_id).state == DispatchState.FAILED
+                with pytest.raises(WorktreePolicyError):
+                    extract_patch(Path(result.job_dir))
+                return
             assert result.exit_code == 0
             assert result.check_result
             assert result.check_result.ok
@@ -81,10 +150,36 @@ def main() -> None:
             assert "test-only" not in Path(result.stdout_log).read_text()
             assert service.get_dispatch(dispatch_id=decision.dispatch_id).input_tokens == 300
             patch = extract_patch(Path(result.job_dir))
-            assert patch
+            assert patch.touched_paths == ("a.py",)
         finally:
             os.environ.pop("LEGION_OPENROUTER_API_KEY")
 
 
+def test_cancellation() -> None:
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--cancel"],
+            env={**os.environ, "PI_FIXTURE_PARENT": tmp},
+        ) as proc,
+    ):
+        deadline = time.monotonic() + 8
+        ready = []
+        while not ready and time.monotonic() < deadline and proc.poll() is None:
+            time.sleep(0.01)
+            ready = list(Path(tmp).glob("*/state/worktree_jobs/*/wt/ready"))
+        if not ready:
+            proc.kill()
+            raise RuntimeError("Synthetic worker did not reach the HTTP boundary")
+        child = int(ready[0].read_text())
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=5) == 0
+        with pytest.raises(ProcessLookupError):
+            os.killpg(child, 0)
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:] == ["--cancel"]:
+        fixture_run(Privacy.PUBLIC, "true", cancel=True)
+    else:
+        main()

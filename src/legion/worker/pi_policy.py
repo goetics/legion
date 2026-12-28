@@ -6,7 +6,7 @@ import shutil
 import subprocess
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -309,6 +309,11 @@ def prepare(
         return {}, "missing_api_key"
     return {
         "private": privacy is Privacy.PRIVATE,
+        "approvalExpiry": (
+            (date.fromisoformat(config.pi_private["verified_at"]) + timedelta(days=31)).isoformat()
+            if privacy is Privacy.PRIVATE
+            else None
+        ),
         "model": asdict(model),
         "task": task,
         "taskId": task_id,

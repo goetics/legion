@@ -9,12 +9,10 @@ Use a source checkout, Python 3.12+, Node 22.19+ and Linux bubblewrap with user 
 ```sh
 uv sync --locked
 npm ci --prefix src/legion/worker/pi --ignore-scripts --no-audit
-make check
-node --no-warnings tests/pi/replay.mjs
-uv run --no-sync python tests/pi/integration.py
+make check-pi
 ```
 
-The replay and integration checks use in-memory synthetic SSE responses and require bubblewrap. For the stock comparison install the upstream coding agent separately into a disposable directory. Only the comparison reads its prompt builder and stock tool definitions.
+The optional check-pi target runs make check, descriptor safety tests, synthetic SSE replay and worktree integration. It requires bubblewrap and Linux procfs. For the stock comparison install the upstream coding agent separately into a disposable directory. Only the comparison reads its prompt builder and stock tool definitions.
 
 ```sh
 stock=$(mktemp -d)
@@ -83,7 +81,7 @@ max_tokens = 8192
 "/work/private/regulated" = "restricted"
 ```
 
-A private dispatch additionally requires an operator-reviewed endpoint agreement, a current strict ZDR match and request-level ZDR. The only candidate is Decart GLM. Verify account-wide ZDR only, exclude safety retention, turn off response caching, logging and product improvement, disable BYOK, and explicitly accept documented legal exceptions. Confirm the exact endpoint's no-improvement terms. The following example is deliberately incomplete. A missing or expired approval blocks execution.
+A private dispatch additionally requires an operator-reviewed endpoint agreement, a current strict ZDR match and request-level ZDR. Each inference attempt, including retries, checks expiry and refreshes the public ZDR row without credentials before reserving quota or sending the body. The only candidate is Decart GLM. Verify account-wide ZDR only, exclude safety retention, turn off response caching, logging and product improvement, disable BYOK, and explicitly accept documented legal exceptions. Confirm the exact endpoint's no-improvement terms. The following example is deliberately incomplete. A missing or expired approval blocks execution.
 
 ```toml
 [pi.private]
@@ -103,13 +101,13 @@ Approval expires after 30 days. Account settings are operator attestations. The 
 
 ## Tools, verification and telemetry
 
-The system message contains a short instruction and applicable tracked AGENTS.md files for the root and authorized paths. The user message carries the existing Legion scope and task. Read-only review offers only `read`. Implementation adds exact-match `edit` for existing owned files, exclusive `write` for missing owned files and argument-free `verify`. The runner checks path components, rejects symlinks, hard links and hidden paths, and limits files to 32 KiB. Use small text files with existing parent directories. No model-controlled shell, search, arbitrary filesystem traversal or network tools.
+The system message contains a short instruction and applicable tracked AGENTS.md files for the root and authorized paths. The user message carries the existing Legion scope and task. Read-only review offers only `read`. Implementation adds exact-match `edit` for existing owned files, exclusive `write` for missing owned files and argument-free `verify`. The runner pins directory descriptors, rejects symlinks, hard links and hidden paths, and limits files to 32 KiB. It atomically replaces edits without truncating the original inode. Use small text files with existing parent directories. No model-controlled shell, search, arbitrary filesystem traversal or network tools.
 
 The gate is an operator-supplied trusted command in a read-only workspace with isolated network, minimal environment and a 30-second timeout. The model gets pass/fail only. A final gate runs independently of tool use. A failed check prevents extraction. This profile expects system tools under /usr and does not bind personal environments. If namespaces are unavailable, verification fails closed.
 
 The JSON result contains diagnostics and normal Legion usage. The final answer lives in `report.txt`. Prompt, reasoning and tool bodies stay out of normal logs. Input tokens include cached tokens. Output includes reasoning. Missing fields stay unknown. Prompt estimates divide serialized UTF-8 bytes by four, rounded up. A conservative byte ceiling protects context. There is no automatic summarization.
 
-The same Legion state directory coordinates account reservations across processes. Local limits are two concurrent requests, 20/minute and 50 per rolling day. The authenticated key check can lower the task budget. Default timeout is 300 seconds, maximum 30 requests, 15 by default. Only pre-stream 502/503/504 responses get up to two jittered retries. A 429 imposes a shared cooldown respecting Retry-After. A timeout, missing usage, malformed tool call, refusal, incomplete stream or gate failure terminates the run. Inspect `diagnostics.error` before scheduling a new attempt. A 404 can mean the provider cannot satisfy the combined privacy, price and capability filters.
+The same Legion state directory coordinates account reservations across processes. Local limits are two concurrent requests, 20/minute and 50 per rolling day. The authenticated key check can lower the task budget. Default timeout is 300 seconds, maximum 30 requests, 15 by default. Only pre-stream 502/503/504 responses get up to two jittered retries. A 429 imposes a shared cooldown respecting Retry-After. SIGTERM and SIGINT cancel the worker and reap its process group. A timeout, missing usage, malformed tool call, refusal, incomplete stream or gate failure terminates the run. Inspect `diagnostics.error` before scheduling a new attempt. A 404 can mean the provider cannot satisfy the combined privacy, price and capability filters.
 
 ## Evaluation
 
