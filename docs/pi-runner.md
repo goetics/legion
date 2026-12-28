@@ -55,17 +55,19 @@ TASK
 
 Use a fresh attempt ID for each new run. `--pi-model` accepts a registered exact ID, role or `auto`. Auto checks current metadata and prefers Nemotron. A worker override must match the dispatch. `legion exec` cannot execute Pi dispatches. A review requires `--kind CODE_REVIEW --author-provider` with an independent author and `--mode review`. Legion checks the persisted author when claiming the dispatch. Older review receipts without an author require a new attempt. Supply only explicitly readable files. Omit paths for supplied-context analysis. Use `legion worktree patch` after successful checks.
 
-| Role | OpenRouter model | Reasoning | Initial assignment |
-|---|---|---|---|
-| legion_pi_ultra | nvidia/nemotron-3-ultra-550b-a55b:free | medium | design or review trial |
-| legion_pi_super | nvidia/nemotron-3.5-super-vl:free | enabled | coding and navigation |
-| legion_pi_lightning | nvidia/nemotron-3.5-lightning:free | disabled | mechanical edits |
-| legion_pi_particle | particle-ai/particle-1:free | low | explicit comparison |
-| legion_pi_glm | z-ai/glm-5.3:free | low | Decart ZDR candidate |
+| Role | OpenRouter model | Reasoning | Initial assignment | Allowed data | Sensitive? |
+|---|---|---|---|---|---|
+| legion_pi_ultra | nvidia/nemotron-3-ultra-550b-a55b:free | medium | design or review trial | Public only | No |
+| legion_pi_super | nvidia/nemotron-3.5-super-vl:free | enabled | coding and navigation | Public only | No |
+| legion_pi_lightning | nvidia/nemotron-3.5-lightning:free | disabled | mechanical edits | Public only | No |
+| legion_pi_particle | particle-ai/particle-1:free | low | explicit comparison | Public only | No |
+| legion_pi_glm | z-ai/glm-5.3:free | low | Decart ZDR candidate | Private after approval | No |
 
 On 2026-12-28 the endpoint feed returned status -5 for Ultra, -2 for Super and 0 for the others. Nonzero statuses are held. NVIDIA trial endpoints disclose security logging and product improvement. Only public or synthetic material is appropriate. Strict data collection filters may yield no eligible endpoint. Prime remains the native default for nonsensitive implementation. Its hosted free catalog labels INTELLECT-4 non-ZDR. No comparative quality ranking is established.
 
 ## Policy and data boundaries
+
+**No listed free endpoint is approved for sensitive data.** Keep credentials, personal information, confidential infrastructure and proprietary material out of these requests. This includes tool output and repository instructions. Private code requires a separate approval. A public repository alone gives no assurance about the contents of a task.
 
 Pi defaults to private. Explicit `--privacy public` and `--sensitivity nonsensitive` are required for public execution. Global and matching directory rules can tighten the grant. Supply `--repo` at route time to bind the directory. Supply `--parent-dispatch-id` for delegated work. Prior attempts for the same task and a declared parent constrain later dispatches. Restricted and local-only classifications exclude Pi before discovery. Existing callers using only the legacy sensitivity contract retain its routing. Explicit private requests cannot fall back to unverified cloud workers.
 
@@ -129,8 +131,20 @@ The comparison uses a synthetic task and one repository instruction. Stock sizes
 
 ## Additional providers
 
+These free options have separate endpoint agreements. A private candidate requires further checks before use. The current Pi worker supports OpenRouter only.
+
+| Service | Free endpoint | Allowed data | Sensitive? |
+|---|---|---|---|
+| Native Prime | INTELLECT-4 | Public only, non-ZDR | No |
+| OpenRouter | INTELLECT-4, Flint 1.1 | Public only | No |
+| Groq | Qwen 3.8 27B | Public only, private candidate with account ZDR | No |
+| Groq | GPT-OSS 120B and 20B | Public only, private candidate pending cache review | No |
+| OpenCode | DeepSeek V4.1 Flash 1214 Free, HY4.1 Flash Free | Public only, private candidates for chat | No |
+| OpenCode | Nemotron Lightning and Super VL, Big Pickle, Flint, Tidepool, Iceman, Muse Ember | Public only, retention or improvement exceptions | No |
+| OpenCode | MiMo-V2.6-Flash Free, Jev 1.13 Free | Public only pending endpoint review | No |
+
 The provider seam is the Pi AI provider factory, explicit model registry, preflight and transport policy. Keep the same agent, tools and worker lifecycle. Each new provider needs a fixed origin, credential binding, independent quota, pricing guard, endpoint approval and serialized-wire tests.
 
-[Groq](https://console.groq.com/docs/your-data) supports account ZDR for both GPT-OSS 120B and Qwen 3.8 27B. Pi 1.12.0 includes `groqProvider` with `GROQ_API_KEY`. The integration needs an independently verified free-only account or explicit billing authorization, authenticated model availability, 10 RPM, 100 requests/day and token ceilings. [Prompt caching](https://console.groq.com/docs/prompt-caching) lists GPT-OSS 120B with two-hour idle expiry. Confirm its ZDR interaction before private use. Qwen is the first candidate. No per-request free price ceiling was verified.
+[Groq](https://console.groq.com/docs/your-data) supports account ZDR for both GPT-OSS 120B and Qwen 3.8 27B. Pi 1.12.0 includes `groqProvider` with `GROQ_API_KEY`. The integration needs an independently verified free-only account or explicit billing authorization, authenticated model availability, 10 RPM, 100 requests/day and token ceilings. [Prompt caching](https://console.groq.com/docs/prompt-caching) lists GPT-OSS 120B and 20B with two-hour idle expiry. Confirm its ZDR interaction before private use. Qwen is the first candidate. No per-request free price ceiling was verified.
 
 [OpenCode](https://opencode.ai/docs/console/models/) confirms ZDR and no training for `deepseek-v4.1-flash-free` and `hy4-flash-free`. Free chat requires OpenCode itself. Its privacy table excludes NVIDIA trials and Flint from private use. Batch requests and results can persist for about 30 days even when chat has ZDR. An independent OpenCode adapter would need explicit client authorization, local session controls, tool isolation and separate quota enforcement. Pi does not impersonate that client.
