@@ -48,7 +48,7 @@ from legion.telemetry.logger import TelemetryLogger
 from legion.telemetry.reporter import ReportResult, generate_report, parse_since_window
 from legion.worker import pi_policy
 from legion.worker.adapters import WorkerMode, WorkerProvider
-from legion.worker.runner import WorkerRunResult, run_worker
+from legion.worker.runner import WorkerRunResult, finalize_worker, run_worker
 
 _MAX_ERROR_DIAGNOSTIC_BYTES = 512
 
@@ -1001,6 +1001,7 @@ class LegionService:
                     heartbeat_interval_sec=hb_interval,
                     on_heartbeat=hb_callback,
                 )
+                worker_res = finalize_worker(worker_res, cancellation)
             except Exception as exc:
                 fail_now = self._clock.now_utc()
                 if claimed_disp.lease_id is not None:

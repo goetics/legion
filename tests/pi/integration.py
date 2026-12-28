@@ -40,6 +40,8 @@ def main() -> None:
     test_cancellation("request", signal.SIGTERM)
     test_cancellation("request", signal.SIGINT)
     test_cancellation("gate", signal.SIGTERM)
+    fixture_run(Privacy.PUBLIC, "true", cancel="publish")
+    fixture_run(Privacy.PUBLIC, "true", cancel="rename")
 
 
 def fixture_run(privacy: Privacy, gate: str, *, cancel: str = "") -> None:
@@ -88,7 +90,27 @@ def fixture_run(privacy: Privacy, gate: str, *, cancel: str = "") -> None:
         assert decision.dispatch_id
         os.environ["LEGION_OPENROUTER_API_KEY"] = "test-only"
         fixture = Path(__file__).with_name("dispatch.mjs").resolve()
+        original_rename = Path.rename
         try:
+            if cancel == "rename":
+
+                def interrupt_rename(path, target):
+                    result = original_rename(path, target)
+                    if path.name == "pending-report.txt":
+                        signal.raise_signal(signal.SIGTERM)
+                    return result
+
+                Path.rename = interrupt_rename
+            if cancel == "publish":
+                # Deliver a signal after the supervisor returns, at the publication decision.
+                original = Path.is_file
+
+                def interrupt(path):
+                    if path.name == "pending-report.txt":
+                        signal.raise_signal(signal.SIGTERM)
+                    return original(path)
+
+                Path.is_file = interrupt
             pi_policy.RUNNER = fixture
             endpoint = {
                 "model_id": model.id,
@@ -183,6 +205,10 @@ def fixture_run(privacy: Privacy, gate: str, *, cancel: str = "") -> None:
             patch = extract_patch(Path(result.job_dir))
             assert patch.touched_paths == ("a.py",)
         finally:
+            if cancel == "rename":
+                Path.rename = original_rename
+            if cancel == "publish":
+                Path.is_file = original
             os.environ.pop("LEGION_OPENROUTER_API_KEY")
 
 

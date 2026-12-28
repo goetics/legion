@@ -232,8 +232,6 @@ def run_worker(
         )
     stdout_text = stdout_log.read_text(encoding="utf-8", errors="replace") if stdout_log.exists() else ""
     parsed = parse_worker_output(provider, stdout_text)
-    if cancellation and cancellation.signum:
-        execution = replace(execution, interrupted_signal=cancellation.signum, exit_code=-cancellation.signum)
     if provider == "pi" and diagnostics is None:
         diagnostics = parsed.diagnostics
         staged = job_dir / "pending-report.txt"
@@ -248,11 +246,6 @@ def run_worker(
             }
         elif not diagnostics or (not diagnostics.get("error") and not staged.is_file()):
             diagnostics = {"error": "invalid_result"}
-        if staged.is_file() and (
-            (execution.exit_code == 0 and not diagnostics.get("error"))
-            or diagnostics.get("error") == "task_conflict"
-        ):
-            staged.rename(spec.report_path)
         if diagnostics.get("error") and execution.exit_code == 0:
             execution = replace(execution, exit_code=1)
     if parsed.usage is not None:
@@ -296,4 +289,36 @@ def run_worker(
         usage=parsed.usage,
         diagnostics=diagnostics,
         interrupted_signal=execution.interrupted_signal,
+    )
+
+
+def finalize_worker(result: WorkerRunResult, cancellation: Cancellation) -> WorkerRunResult:
+    """Publish only a verified result and reconcile signals received during publication."""
+    report = Path(result.report_path)
+    staged = report.with_name("pending-report.txt")
+    published = False
+    if result.provider == "pi" and result.diagnostics and cancellation.signum is None:
+        error = result.diagnostics.get("error")
+        approved = (
+            result.exit_code == 0 and not error and (result.check_result is None or result.check_result.ok)
+        )
+        if (approved or error == "task_conflict") and staged.is_file() and cancellation.signum is None:
+            staged.rename(report)
+            published = True
+    sig = cancellation.signum
+    if sig is None or result.interrupted_signal == sig:
+        return result
+    if published:
+        report.rename(staged)
+    check = result.check_result
+    if result.mode == "implement":
+        job_dir = Path(result.job_dir)
+        (job_dir / "meta" / "exit").write_text(f"{-sig}\n", encoding="utf-8")
+        check = check_worktree(job_dir, worker_exit_code=-sig)
+    return replace(
+        result,
+        exit_code=-sig,
+        interrupted_signal=sig,
+        check_result=check,
+        diagnostics={**(result.diagnostics or {}), "error": "cancelled"},
     )
