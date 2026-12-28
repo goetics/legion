@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from legion.config import LegionConfig
-from legion.domain.errors import WorktreePolicyError
+from legion.domain.errors import InvalidInputError, WorktreePolicyError
 from legion.domain.models import (
     DispatchState,
     Privacy,
@@ -35,10 +35,14 @@ def main() -> None:
         (Privacy.PUBLIC, "false"),
     ):
         fixture_run(privacy, gate)
-    test_cancellation()
+    test_cancellation("startup", signal.SIGTERM)
+    test_cancellation("startup", signal.SIGINT)
+    test_cancellation("request", signal.SIGTERM)
+    test_cancellation("request", signal.SIGINT)
+    test_cancellation("gate", signal.SIGTERM)
 
 
-def fixture_run(privacy: Privacy, gate: str, *, cancel: bool = False) -> None:
+def fixture_run(privacy: Privacy, gate: str, *, cancel: str = "") -> None:
     with tempfile.TemporaryDirectory(dir=os.environ.get("PI_FIXTURE_PARENT")) as tmp:
         root = Path(tmp)
         repo = root / "repo"
@@ -71,7 +75,7 @@ def fixture_run(privacy: Privacy, gate: str, *, cancel: bool = False) -> None:
         decision = service.route(
             RouteRequest(
                 "fixture",
-                "cancel" if cancel else "fix",
+                cancel or "fix",
                 "1",
                 TaskKind.IMPLEMENTATION,
                 Sensitivity.NONSENSITIVE,
@@ -104,7 +108,14 @@ def fixture_run(privacy: Privacy, gate: str, *, cancel: bool = False) -> None:
                 "safety_retention": False,
                 "supports_implicit_caching": False,
             }
-            pi_policy.fetch_endpoint = lambda _: endpoint
+
+            def discovery(_model):
+                if cancel == "startup":
+                    (root / "startup").write_text(decision.dispatch_id)
+                    time.sleep(10)
+                return endpoint
+
+            pi_policy.fetch_endpoint = discovery
             pi_policy.public_data = lambda path: [endpoint] if path == "/endpoints/zdr" else []
             result = service.run_worker_dispatch(
                 provider="pi",
@@ -119,14 +130,34 @@ def fixture_run(privacy: Privacy, gate: str, *, cancel: bool = False) -> None:
             )
             print(json.dumps(result.diagnostics))
             if cancel:
-                assert result.interrupted_signal == signal.SIGTERM
+                assert result.interrupted_signal in (signal.SIGTERM, signal.SIGINT)
                 assert result.exit_code != 0
                 assert result.diagnostics["error"] == "cancelled"
                 assert result.recorded_outcome == "CANCELLED"
                 assert not result.check_result.ok
-                assert service.get_dispatch(dispatch_id=decision.dispatch_id).state == DispatchState.CANCELLED
+                record = service.get_dispatch(dispatch_id=decision.dispatch_id)
+                assert record.state == DispatchState.CANCELLED
+                assert record.finished_at_utc is not None
+                with pytest.raises(InvalidInputError, match="terminal dispatch replay"):
+                    service.route(
+                        RouteRequest(
+                            "fixture",
+                            cancel,
+                            "1",
+                            TaskKind.IMPLEMENTATION,
+                            Sensitivity.NONSENSITIVE,
+                            pi_model=model.id,
+                            privacy=privacy,
+                        )
+                    )
                 assert not Path(result.report_path).exists()
-                assert Path(result.worktree_path, "requests").read_text() == "one\n"
+                with pytest.raises(WorktreePolicyError):
+                    extract_patch(Path(result.job_dir))
+                requests = Path(result.worktree_path, "requests")
+                if cancel != "request":
+                    assert not requests.exists()
+                else:
+                    assert requests.read_text() == "one\n"
                 return
             if gate == "false":
                 assert result.exit_code != 0
@@ -155,11 +186,11 @@ def fixture_run(privacy: Privacy, gate: str, *, cancel: bool = False) -> None:
             os.environ.pop("LEGION_OPENROUTER_API_KEY")
 
 
-def test_cancellation() -> None:
+def test_cancellation(phase: str, sig: signal.Signals) -> None:
     with (
         tempfile.TemporaryDirectory() as tmp,
         subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "--cancel"],
+            [sys.executable, str(Path(__file__).resolve()), "--cancel", phase],
             env={**os.environ, "PI_FIXTURE_PARENT": tmp},
         ) as proc,
     ):
@@ -167,19 +198,24 @@ def test_cancellation() -> None:
         ready = []
         while not ready and time.monotonic() < deadline and proc.poll() is None:
             time.sleep(0.01)
-            ready = list(Path(tmp).glob("*/state/worktree_jobs/*/wt/ready"))
+            pattern = "*/startup" if phase == "startup" else "*/state/worktree_jobs/*/wt/ready"
+            ready = list(Path(tmp).glob(pattern))
         if not ready:
             proc.kill()
             raise RuntimeError("Synthetic worker did not reach the HTTP boundary")
-        child = int(ready[0].read_text())
-        proc.send_signal(signal.SIGTERM)
-        assert proc.wait(timeout=5) == 0
-        with pytest.raises(ProcessLookupError):
-            os.killpg(child, 0)
+        if phase == "startup":
+            proc.send_signal(sig)
+            assert proc.wait(timeout=5) == 0
+        else:
+            child = int(ready[0].read_text())
+            proc.send_signal(sig)
+            assert proc.wait(timeout=5) == 0
+            with pytest.raises(ProcessLookupError):
+                os.killpg(child, 0)
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--cancel"]:
-        fixture_run(Privacy.PUBLIC, "true", cancel=True)
+    if sys.argv[1:2] == ["--cancel"]:
+        fixture_run(Privacy.PUBLIC, "true", cancel=sys.argv[2])
     else:
         main()

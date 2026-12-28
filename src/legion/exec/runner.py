@@ -8,10 +8,10 @@ import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import IO, Any
+from typing import IO
 
 from legion.domain.errors import LegionError
 from legion.domain.models import Clock, SystemClock
@@ -24,6 +24,51 @@ class ExecRunResult:
     interrupted_signal: int | None
     duration_sec: float
     spawn_error: str | None = None
+
+
+class StartupInterruptedError(Exception):
+    """Interrupt a blocking preflight without raising inside a database transaction."""
+
+
+@dataclass
+class Cancellation:
+    signum: int | None = None
+    process: subprocess.Popen[bytes] | None = None
+    preparing: bool = False
+
+    def handle(self, signum: int, _frame: object) -> None:
+        if self.signum is not None:
+            return
+        self.signum = signum
+        if self.process is not None:
+            with contextlib.suppress(OSError):
+                os.killpg(self.process.pid, signum)
+        elif self.preparing:
+            raise StartupInterruptedError
+
+    @contextlib.contextmanager
+    def preflight(self) -> Iterator[None]:
+        self.preparing = True
+        try:
+            if self.signum is not None:
+                raise StartupInterruptedError
+            yield
+        finally:
+            self.preparing = False
+
+
+@contextlib.contextmanager
+def capture_signals() -> Iterator[Cancellation]:
+    cancellation = Cancellation()
+    if threading.current_thread() is not threading.main_thread():
+        yield cancellation
+        return
+    previous = {sig: signal.signal(sig, cancellation.handle) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield cancellation
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def _reap_process_group(proc: subprocess.Popen[bytes], *, grace_sec: float) -> None:
@@ -67,13 +112,14 @@ def run_subprocess(
     heartbeat_interval_sec: float | None = None,
     on_heartbeat: Callable[[], None] | None = None,
     clock: Clock | None = None,
+    cancellation: Cancellation | None = None,
 ) -> ExecRunResult:
     """Execute a worker command in a new process group with heartbeat and signal handling."""
     active_clock: Clock = clock or SystemClock()
     start_mono = active_clock.monotonic()
     log_fh: IO[bytes] | None = None
 
-    install_signals = False
+    stack = contextlib.ExitStack()
     try:
         stdout_target: int | IO[bytes] | IO[str] | None = stdout
         stderr_target: int | IO[bytes] | IO[str] | None = stderr
@@ -90,23 +136,10 @@ def run_subprocess(
                 stdout_target = 2
             stderr_target = None
 
-        interrupted: list[int | None] = [None]
-        proc: subprocess.Popen[bytes] | None = None
-        install_signals = threading.current_thread() is threading.main_thread()
-        prev_sigint: Any = None
-        prev_sigterm: Any = None
-
-        def _handle_signal(signum: int, _frame: Any) -> None:
-            if interrupted[0] is None:
-                interrupted[0] = signum
-            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
-                if proc is not None:
-                    os.killpg(proc.pid, signum)
-
-        if install_signals:
-            prev_sigint = signal.signal(signal.SIGINT, _handle_signal)
-            prev_sigterm = signal.signal(signal.SIGTERM, _handle_signal)
-
+        if cancellation is None:
+            cancellation = stack.enter_context(capture_signals())
+        if cancellation.signum is not None:
+            return ExecRunResult(-cancellation.signum, False, cancellation.signum, 0.0)
         try:
             proc = subprocess.Popen(
                 list(cmd),
@@ -132,6 +165,7 @@ def run_subprocess(
                 spawn_error=str(exc),
             )
 
+        cancellation.process = proc
         stop_heartbeat = threading.Event()
         hb_thread: threading.Thread | None = None
 
@@ -151,7 +185,7 @@ def run_subprocess(
         try:
             deadline = (start_mono + timeout_sec) if timeout_sec is not None else None
             while True:
-                if interrupted[0] is not None:
+                if cancellation.signum is not None:
                     break
 
                 slice_timeout = 0.1
@@ -175,21 +209,21 @@ def run_subprocess(
             stop_heartbeat.set()
             if hb_thread is not None:
                 hb_thread.join(timeout=1.0)
-            if proc.poll() is None or stdout is not None or interrupted[0] is not None:
+            if proc.poll() is None or stdout is not None or cancellation.signum is not None:
                 _reap_process_group(proc, grace_sec=kill_grace_sec)
             if proc.stdin is not None:
                 proc.stdin.close()
 
         duration = max(0.0, active_clock.monotonic() - start_mono)
         return ExecRunResult(
-            exit_code=proc.returncode if interrupted[0] is None else -interrupted[0],
+            exit_code=proc.returncode if cancellation.signum is None else -cancellation.signum,
             timed_out=timed_out,
-            interrupted_signal=interrupted[0],
+            interrupted_signal=cancellation.signum,
             duration_sec=duration,
         )
     finally:
-        if install_signals:
-            signal.signal(signal.SIGINT, prev_sigint)
-            signal.signal(signal.SIGTERM, prev_sigterm)
+        if cancellation is not None:
+            cancellation.process = None
+        stack.close()
         if log_fh is not None:
             log_fh.close()

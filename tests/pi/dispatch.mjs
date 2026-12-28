@@ -1,8 +1,19 @@
 // Synthetic HTTP boundary for the complete Legion worker subprocess.
 import fs from "node:fs";
+import childProcess from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { run } from "../../src/legion/worker/pi/runner.mjs";
 
 const options = JSON.parse(fs.readFileSync(0, "utf8"));
+if (options.taskId === "gate") {
+  // Keep the synchronous gate active while the parent forwards the signal.
+  childProcess.spawnSync = () => {
+    fs.writeFileSync("ready", String(process.pid));
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+    return {status: 0};
+  };
+  syncBuiltinESMExports();
+}
 const calls = [
   { name: "read", arguments: { path: "a.py" } },
   { name: "edit", arguments: { path: "a.py", old: "x = 1", new: "x = 2" } },
@@ -19,7 +30,7 @@ const stats = await run(options, async (url, init) => {
       supported_parameters: ["tools", "max_tokens", "reasoning", "temperature", "top_p", "reasoning_effort"],
     }]});
   }
-  if (options.taskId === "cancel") {
+  if (options.taskId === "request") {
     fs.appendFileSync("requests", "one\n");
     fs.writeFileSync("ready", String(process.pid));
     await new Promise(resolve => setTimeout(resolve, 1000));

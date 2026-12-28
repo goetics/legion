@@ -39,7 +39,7 @@ from legion.domain.models import (
     TaskKind,
     format_utc,
 )
-from legion.exec.runner import run_subprocess
+from legion.exec.runner import capture_signals, run_subprocess
 from legion.quota.agy import AgyPoller
 from legion.quota.codex import CodexPoller
 from legion.routing.constraints import requires_cross_provider
@@ -946,200 +946,107 @@ class LegionService:
         elif read_paths:
             raise InvalidInputError("--read is only for Pi")
         allowed_bins = self._config.exec_allowed_binaries.get(existing.provider, ())
-        claimed_disp, lease_rec = self._store.claim_dispatch_for_exec(
-            dispatch_id=dispatch_id,
-            lease_id=lease_id,
-            cmd_basename=binary_name,
-            allowed_binaries=allowed_bins,
-            now_utc=self._clock.now_utc(),
-        )
-
-        hb_interval: float | None = None
-        hb_callback = None
-        if lease_rec is not None:
-            ttl_sec = max(1.0, (lease_rec.expires_at_utc - lease_rec.created_at_utc).total_seconds())
-            hb_interval = (
-                heartbeat_interval_override_sec
-                if heartbeat_interval_override_sec is not None
-                else max(1.0, ttl_sec * self._config.exec_heartbeat_fraction)
+        with capture_signals() as cancellation:
+            claimed_disp, lease_rec = self._store.claim_dispatch_for_exec(
+                dispatch_id=dispatch_id,
+                lease_id=lease_id,
+                cmd_basename=binary_name,
+                allowed_binaries=allowed_bins,
+                now_utc=self._clock.now_utc(),
             )
-            extend_sec = min(MAX_LEASE_TTL_SEC, max(60, round(ttl_sec)))
-            active_lease_id = lease_rec.lease_id
 
-            def _renew() -> None:
-                self._store.renew_lease(active_lease_id, extend_sec=extend_sec, clock=self._clock)
-
-            hb_callback = _renew
-
-        resolved_model = model if model is not None else _default_worker_model(provider, claimed_disp.model)
-        resolved_effort = effort if effort is not None else claimed_disp.effort
-
-        try:
-            worker_res = run_worker(
-                repo_root=repo_root,
-                state_dir=self._state_dir,
-                provider=provider,
-                mode=mode,
-                task=task,
-                owned_paths=owned_paths,
-                read_paths=read_paths,
-                pi_config=self._config if provider == "pi" else None,
-                pi_task_id=claimed_disp.task_id,
-                pi_privacy=claimed_disp.privacy or Privacy.PRIVATE,
-                locked_test_paths=locked_test_paths,
-                model=resolved_model,
-                effort=resolved_effort,
-                gate_cmd=gate_cmd,
-                max_turns=max_turns,
-                timeout_sec=timeout_sec,
-                strict_ignored=strict_ignored,
-                strict_suppressions=strict_suppressions,
-                heartbeat_interval_sec=hb_interval,
-                on_heartbeat=hb_callback,
-            )
-        except Exception as exc:
-            fail_now = self._clock.now_utc()
-            if claimed_disp.lease_id is not None:
-                self._store.cancel_lease(
-                    claimed_disp.lease_id,
-                    reason=f"worker setup failed: {_sanitize_error_diagnostic(str(exc), 128)}",
-                    clock=self._clock,
+            hb_interval: float | None = None
+            hb_callback = None
+            if lease_rec is not None:
+                ttl_sec = max(1.0, (lease_rec.expires_at_utc - lease_rec.created_at_utc).total_seconds())
+                hb_interval = (
+                    heartbeat_interval_override_sec
+                    if heartbeat_interval_override_sec is not None
+                    else max(1.0, ttl_sec * self._config.exec_heartbeat_fraction)
                 )
-            self._store.finish_dispatch(
-                claimed_disp.dispatch_id,
-                state=DispatchState.FAILED,
-                exit_code=None,
-                duration_sec=0.0,
-                finished_at_utc=fail_now,
-            )
-            raise
+                extend_sec = min(MAX_LEASE_TTL_SEC, max(60, round(ttl_sec)))
+                active_lease_id = lease_rec.lease_id
 
-        finished_now = self._clock.now_utc()
-        usage = worker_res.usage
-        u_in = usage.input_tokens if usage is not None else None
-        u_cached = usage.cached_input_tokens if usage is not None else None
-        u_out = usage.output_tokens if usage is not None else None
-        u_reason = usage.reasoning_tokens if usage is not None else None
-        u_total = usage.total_tokens if usage is not None else None
-        u_cost = usage.cost_usd if usage is not None else None
+                def _renew() -> None:
+                    self._store.renew_lease(active_lease_id, extend_sec=extend_sec, clock=self._clock)
 
-        lease_state: LeaseState | None = None
-        recorded_event_id: str | None = None
-        recorded_outcome: Outcome | None = None
+                hb_callback = _renew
 
-        if worker_res.interrupted_signal is not None or worker_res.spawn_error is not None:
-            interrupted = worker_res.interrupted_signal is not None
-            final_disp_state = DispatchState.CANCELLED if interrupted else DispatchState.FAILED
-            outcome = Outcome.CANCELLED if interrupted else Outcome.ERROR
-            reason = (
-                f"worker interrupted by signal {worker_res.interrupted_signal}"
-                if interrupted
-                else f"worker spawn failed: {_sanitize_error_diagnostic(worker_res.spawn_error or '', 256)}"
+            resolved_model = (
+                model if model is not None else _default_worker_model(provider, claimed_disp.model)
             )
-            if claimed_disp.lease_id is not None:
-                cancelled = self._store.cancel_lease(
-                    claimed_disp.lease_id,
-                    reason=reason[:128],
-                    clock=self._clock,
+            resolved_effort = effort if effort is not None else claimed_disp.effort
+
+            try:
+                worker_res = run_worker(
+                    repo_root=repo_root,
+                    state_dir=self._state_dir,
+                    provider=provider,
+                    mode=mode,
+                    task=task,
+                    owned_paths=owned_paths,
+                    read_paths=read_paths,
+                    cancellation=cancellation,
+                    pi_config=self._config if provider == "pi" else None,
+                    pi_task_id=claimed_disp.task_id,
+                    pi_privacy=claimed_disp.privacy or Privacy.PRIVATE,
+                    locked_test_paths=locked_test_paths,
+                    model=resolved_model,
+                    effort=resolved_effort,
+                    gate_cmd=gate_cmd,
+                    max_turns=max_turns,
+                    timeout_sec=timeout_sec,
+                    strict_ignored=strict_ignored,
+                    strict_suppressions=strict_suppressions,
+                    heartbeat_interval_sec=hb_interval,
+                    on_heartbeat=hb_callback,
                 )
-                lease_state = cancelled.state
-            rec = self.record_attempt(
-                AttemptEvent(
-                    event_id=str(uuid.uuid4()),
-                    recorded_at_utc=finished_now,
-                    campaign_id=claimed_disp.campaign_id,
-                    task_id=claimed_disp.task_id,
-                    attempt_id=claimed_disp.attempt_id,
-                    provider=claimed_disp.provider,
-                    model=claimed_disp.model,
-                    kind=claimed_disp.kind,
-                    outcome=outcome,
-                    lease_id=claimed_disp.lease_id,
-                    role=claimed_disp.role,
-                    effort=claimed_disp.effort,
-                    measurement_status=MeasurementStatus.MEASURED,
-                    input_tokens=u_in,
-                    cached_input_tokens=u_cached,
-                    output_tokens=u_out,
-                    reasoning_tokens=u_reason,
-                    total_tokens=u_total,
-                    duration_sec=round(worker_res.duration_sec, 3),
-                    cost_usd=u_cost,
-                    notes=reason,
+            except Exception as exc:
+                fail_now = self._clock.now_utc()
+                if claimed_disp.lease_id is not None:
+                    self._store.cancel_lease(
+                        claimed_disp.lease_id,
+                        reason=f"worker setup failed: {_sanitize_error_diagnostic(str(exc), 128)}",
+                        clock=self._clock,
+                    )
+                self._store.finish_dispatch(
+                    claimed_disp.dispatch_id,
+                    state=DispatchState.FAILED,
+                    exit_code=None,
+                    duration_sec=0.0,
+                    finished_at_utc=fail_now,
                 )
-            )
-            recorded_event_id = rec.event_id
-            recorded_outcome = outcome
-            if rec.lease_state is not None:
-                lease_state = rec.lease_state
-        elif worker_res.timed_out:
-            final_disp_state = DispatchState.TIMED_OUT
-            rec = self.record_attempt(
-                AttemptEvent(
-                    event_id=str(uuid.uuid4()),
-                    recorded_at_utc=finished_now,
-                    campaign_id=claimed_disp.campaign_id,
-                    task_id=claimed_disp.task_id,
-                    attempt_id=claimed_disp.attempt_id,
-                    provider=claimed_disp.provider,
-                    model=claimed_disp.model,
-                    kind=claimed_disp.kind,
-                    outcome=Outcome.STALL_RETRY,
-                    lease_id=claimed_disp.lease_id,
-                    role=claimed_disp.role,
-                    effort=claimed_disp.effort,
-                    measurement_status=MeasurementStatus.MEASURED,
-                    input_tokens=u_in,
-                    cached_input_tokens=u_cached,
-                    output_tokens=u_out,
-                    reasoning_tokens=u_reason,
-                    total_tokens=u_total,
-                    duration_sec=round(worker_res.duration_sec, 3),
-                    cost_usd=u_cost,
-                    notes=(
-                        f"worker timed out after {timeout_sec:.1f}s" if timeout_sec else "worker timed out"
-                    ),
+                raise
+
+            finished_now = self._clock.now_utc()
+            usage = worker_res.usage
+            u_in = usage.input_tokens if usage is not None else None
+            u_cached = usage.cached_input_tokens if usage is not None else None
+            u_out = usage.output_tokens if usage is not None else None
+            u_reason = usage.reasoning_tokens if usage is not None else None
+            u_total = usage.total_tokens if usage is not None else None
+            u_cost = usage.cost_usd if usage is not None else None
+
+            lease_state: LeaseState | None = None
+            recorded_event_id: str | None = None
+            recorded_outcome: Outcome | None = None
+
+            if worker_res.interrupted_signal is not None or worker_res.spawn_error is not None:
+                interrupted = worker_res.interrupted_signal is not None
+                final_disp_state = DispatchState.CANCELLED if interrupted else DispatchState.FAILED
+                outcome = Outcome.CANCELLED if interrupted else Outcome.ERROR
+                reason = (
+                    f"worker interrupted by signal {worker_res.interrupted_signal}"
+                    if interrupted
+                    else f"worker spawn failed: {_sanitize_error_diagnostic(worker_res.spawn_error or '', 256)}"
                 )
-            )
-            recorded_event_id = rec.event_id
-            recorded_outcome = Outcome.STALL_RETRY
-            lease_state = rec.lease_state
-        elif worker_res.exit_code != 0:
-            final_disp_state = DispatchState.FAILED
-            rec = self.record_attempt(
-                AttemptEvent(
-                    event_id=str(uuid.uuid4()),
-                    recorded_at_utc=finished_now,
-                    campaign_id=claimed_disp.campaign_id,
-                    task_id=claimed_disp.task_id,
-                    attempt_id=claimed_disp.attempt_id,
-                    provider=claimed_disp.provider,
-                    model=claimed_disp.model,
-                    kind=claimed_disp.kind,
-                    outcome=Outcome.ERROR,
-                    lease_id=claimed_disp.lease_id,
-                    role=claimed_disp.role,
-                    effort=claimed_disp.effort,
-                    measurement_status=MeasurementStatus.MEASURED,
-                    input_tokens=u_in,
-                    cached_input_tokens=u_cached,
-                    output_tokens=u_out,
-                    reasoning_tokens=u_reason,
-                    total_tokens=u_total,
-                    duration_sec=round(worker_res.duration_sec, 3),
-                    cost_usd=u_cost,
-                    notes=f"worker exited with code {worker_res.exit_code}",
-                )
-            )
-            recorded_event_id = rec.event_id
-            recorded_outcome = Outcome.ERROR
-            lease_state = rec.lease_state
-        else:
-            policy_failed = mode == "implement" and (
-                worker_res.check_result is None or not worker_res.check_result.ok
-            )
-            final_disp_state = DispatchState.FAILED if policy_failed else DispatchState.COMPLETED
-            if on_zero == "accept" and not policy_failed:
+                if claimed_disp.lease_id is not None:
+                    cancelled = self._store.cancel_lease(
+                        claimed_disp.lease_id,
+                        reason=reason[:128],
+                        clock=self._clock,
+                    )
+                    lease_state = cancelled.state
                 rec = self.record_attempt(
                     AttemptEvent(
                         event_id=str(uuid.uuid4()),
@@ -1150,7 +1057,7 @@ class LegionService:
                         provider=claimed_disp.provider,
                         model=claimed_disp.model,
                         kind=claimed_disp.kind,
-                        outcome=Outcome.ACCEPTED,
+                        outcome=outcome,
                         lease_id=claimed_disp.lease_id,
                         role=claimed_disp.role,
                         effort=claimed_disp.effort,
@@ -1162,41 +1069,140 @@ class LegionService:
                         total_tokens=u_total,
                         duration_sec=round(worker_res.duration_sec, 3),
                         cost_usd=u_cost,
+                        notes=reason,
                     )
                 )
                 recorded_event_id = rec.event_id
-                recorded_outcome = Outcome.ACCEPTED
-                lease_state = rec.lease_state
-            elif claimed_disp.lease_id is not None:
-                lease_state = self._store.mark_lease_pending_poll_release(
-                    claimed_disp.lease_id,
-                    campaign_id=claimed_disp.campaign_id,
-                    task_id=claimed_disp.task_id,
-                    attempt_id=claimed_disp.attempt_id,
-                    provider=claimed_disp.provider,
-                    completed_at_utc=finished_now,
+                recorded_outcome = outcome
+                if rec.lease_state is not None:
+                    lease_state = rec.lease_state
+            elif worker_res.timed_out:
+                final_disp_state = DispatchState.TIMED_OUT
+                rec = self.record_attempt(
+                    AttemptEvent(
+                        event_id=str(uuid.uuid4()),
+                        recorded_at_utc=finished_now,
+                        campaign_id=claimed_disp.campaign_id,
+                        task_id=claimed_disp.task_id,
+                        attempt_id=claimed_disp.attempt_id,
+                        provider=claimed_disp.provider,
+                        model=claimed_disp.model,
+                        kind=claimed_disp.kind,
+                        outcome=Outcome.STALL_RETRY,
+                        lease_id=claimed_disp.lease_id,
+                        role=claimed_disp.role,
+                        effort=claimed_disp.effort,
+                        measurement_status=MeasurementStatus.MEASURED,
+                        input_tokens=u_in,
+                        cached_input_tokens=u_cached,
+                        output_tokens=u_out,
+                        reasoning_tokens=u_reason,
+                        total_tokens=u_total,
+                        duration_sec=round(worker_res.duration_sec, 3),
+                        cost_usd=u_cost,
+                        notes=(
+                            f"worker timed out after {timeout_sec:.1f}s"
+                            if timeout_sec
+                            else "worker timed out"
+                        ),
+                    )
                 )
+                recorded_event_id = rec.event_id
+                recorded_outcome = Outcome.STALL_RETRY
+                lease_state = rec.lease_state
+            elif worker_res.exit_code != 0:
+                final_disp_state = DispatchState.FAILED
+                rec = self.record_attempt(
+                    AttemptEvent(
+                        event_id=str(uuid.uuid4()),
+                        recorded_at_utc=finished_now,
+                        campaign_id=claimed_disp.campaign_id,
+                        task_id=claimed_disp.task_id,
+                        attempt_id=claimed_disp.attempt_id,
+                        provider=claimed_disp.provider,
+                        model=claimed_disp.model,
+                        kind=claimed_disp.kind,
+                        outcome=Outcome.ERROR,
+                        lease_id=claimed_disp.lease_id,
+                        role=claimed_disp.role,
+                        effort=claimed_disp.effort,
+                        measurement_status=MeasurementStatus.MEASURED,
+                        input_tokens=u_in,
+                        cached_input_tokens=u_cached,
+                        output_tokens=u_out,
+                        reasoning_tokens=u_reason,
+                        total_tokens=u_total,
+                        duration_sec=round(worker_res.duration_sec, 3),
+                        cost_usd=u_cost,
+                        notes=f"worker exited with code {worker_res.exit_code}",
+                    )
+                )
+                recorded_event_id = rec.event_id
+                recorded_outcome = Outcome.ERROR
+                lease_state = rec.lease_state
+            else:
+                policy_failed = mode == "implement" and (
+                    worker_res.check_result is None or not worker_res.check_result.ok
+                )
+                final_disp_state = DispatchState.FAILED if policy_failed else DispatchState.COMPLETED
+                if on_zero == "accept" and not policy_failed:
+                    rec = self.record_attempt(
+                        AttemptEvent(
+                            event_id=str(uuid.uuid4()),
+                            recorded_at_utc=finished_now,
+                            campaign_id=claimed_disp.campaign_id,
+                            task_id=claimed_disp.task_id,
+                            attempt_id=claimed_disp.attempt_id,
+                            provider=claimed_disp.provider,
+                            model=claimed_disp.model,
+                            kind=claimed_disp.kind,
+                            outcome=Outcome.ACCEPTED,
+                            lease_id=claimed_disp.lease_id,
+                            role=claimed_disp.role,
+                            effort=claimed_disp.effort,
+                            measurement_status=MeasurementStatus.MEASURED,
+                            input_tokens=u_in,
+                            cached_input_tokens=u_cached,
+                            output_tokens=u_out,
+                            reasoning_tokens=u_reason,
+                            total_tokens=u_total,
+                            duration_sec=round(worker_res.duration_sec, 3),
+                            cost_usd=u_cost,
+                        )
+                    )
+                    recorded_event_id = rec.event_id
+                    recorded_outcome = Outcome.ACCEPTED
+                    lease_state = rec.lease_state
+                elif claimed_disp.lease_id is not None:
+                    lease_state = self._store.mark_lease_pending_poll_release(
+                        claimed_disp.lease_id,
+                        campaign_id=claimed_disp.campaign_id,
+                        task_id=claimed_disp.task_id,
+                        attempt_id=claimed_disp.attempt_id,
+                        provider=claimed_disp.provider,
+                        completed_at_utc=finished_now,
+                    )
 
-        self._store.finish_dispatch(
-            claimed_disp.dispatch_id,
-            state=final_disp_state,
-            exit_code=worker_res.exit_code,
-            duration_sec=worker_res.duration_sec,
-            finished_at_utc=finished_now,
-            input_tokens=u_in,
-            cached_input_tokens=u_cached,
-            output_tokens=u_out,
-            reasoning_tokens=u_reason,
-            total_tokens=u_total,
-            cost_usd=u_cost,
-        )
-        return replace(
-            worker_res,
-            dispatch_id=claimed_disp.dispatch_id,
-            lease_state=lease_state.value if lease_state is not None else None,
-            recorded_event_id=recorded_event_id,
-            recorded_outcome=recorded_outcome.value if recorded_outcome is not None else None,
-        )
+            self._store.finish_dispatch(
+                claimed_disp.dispatch_id,
+                state=final_disp_state,
+                exit_code=worker_res.exit_code,
+                duration_sec=worker_res.duration_sec,
+                finished_at_utc=finished_now,
+                input_tokens=u_in,
+                cached_input_tokens=u_cached,
+                output_tokens=u_out,
+                reasoning_tokens=u_reason,
+                total_tokens=u_total,
+                cost_usd=u_cost,
+            )
+            return replace(
+                worker_res,
+                dispatch_id=claimed_disp.dispatch_id,
+                lease_state=lease_state.value if lease_state is not None else None,
+                recorded_event_id=recorded_event_id,
+                recorded_outcome=recorded_outcome.value if recorded_outcome is not None else None,
+            )
 
     def renew_lease(self, lease_id: str, *, extend_sec: int = 1800) -> LeaseRecord:
         _validate_non_empty(lease_id, "lease_id")

@@ -13,7 +13,7 @@ from pathlib import Path
 from legion.config import LegionConfig
 from legion.domain.errors import InvalidInputError
 from legion.domain.models import Privacy
-from legion.exec.runner import ExecRunResult, run_subprocess
+from legion.exec.runner import Cancellation, ExecRunResult, StartupInterruptedError, run_subprocess
 from legion.worker import pi_policy
 from legion.worker.adapters import (
     WorkerCommandSpec,
@@ -63,6 +63,7 @@ def _execute(
     *,
     heartbeat_interval_sec: float | None = None,
     on_heartbeat: Callable[[], None] | None = None,
+    cancellation: Cancellation | None = None,
 ) -> ExecRunResult:
     with stdout_log.open("wb") as stdout, stderr_log.open("wb") as stderr:
         return run_subprocess(
@@ -78,6 +79,7 @@ def _execute(
             kill_grace_sec=1.0,
             heartbeat_interval_sec=heartbeat_interval_sec,
             on_heartbeat=on_heartbeat,
+            cancellation=cancellation,
         )
 
 
@@ -106,6 +108,7 @@ def run_worker(
     job_id: str | None = None,
     heartbeat_interval_sec: float | None = None,
     on_heartbeat: Callable[[], None] | None = None,
+    cancellation: Cancellation | None = None,
 ) -> WorkerRunResult:
     markers = ("LEGION_WORKER_ACTIVE", "GEMINI_CODEX_WORKER", "LEGION_AGY_WORKER")
     if any(os.environ.get(key) == "1" for key in markers):
@@ -183,30 +186,38 @@ def run_worker(
         if pi_config is None:
             raise InvalidInputError("Missing Pi configuration")
         spec = replace(spec, env={"PATH": "/usr/bin:/bin", "HOME": str(job_dir), "LEGION_WORKER_ACTIVE": "1"})
-        options, error = pi_policy.prepare(
-            config=pi_config,
-            privacy=pi_privacy,
-            model_id=model or "",
-            cwd=cwd,
-            job_dir=job_dir,
-            state_dir=state_dir,
-            task=prompt,
-            task_id=pi_task_id or "",
-            owned=owned_paths,
-            locked=locked_test_paths,
-            readable=read_paths,
-            mode=mode,
-            gate=gate_cmd,
-            turns=max_turns,
-        )
+        if cancellation is None:
+            cancellation = Cancellation()
+        try:
+            with cancellation.preflight():
+                options, error = pi_policy.prepare(
+                    config=pi_config,
+                    privacy=pi_privacy,
+                    model_id=model or "",
+                    cwd=cwd,
+                    job_dir=job_dir,
+                    state_dir=state_dir,
+                    task=prompt,
+                    task_id=pi_task_id or "",
+                    owned=owned_paths,
+                    locked=locked_test_paths,
+                    readable=read_paths,
+                    mode=mode,
+                    gate=gate_cmd,
+                    turns=max_turns,
+                )
+        except StartupInterruptedError:
+            error = "cancelled"
         if error:
             diagnostics = {"error": error, "model": model, "provider": "openrouter", "task_id": pi_task_id}
         else:
+            options["report"] = str(job_dir / "pending-report.txt")
             spec = replace(spec, stdin_text=json.dumps(options))
     if diagnostics is not None:
         stdout_log.write_text("")
         stderr_log.write_text("")
-        execution = ExecRunResult(1, False, None, 0.0)
+        sig = cancellation.signum if cancellation else None
+        execution = ExecRunResult(-sig if sig else 1, False, sig, 0.0)
     else:
         execution = _execute(
             spec,
@@ -217,11 +228,15 @@ def run_worker(
             timeout_sec,
             heartbeat_interval_sec=heartbeat_interval_sec,
             on_heartbeat=on_heartbeat,
+            cancellation=cancellation,
         )
     stdout_text = stdout_log.read_text(encoding="utf-8", errors="replace") if stdout_log.exists() else ""
     parsed = parse_worker_output(provider, stdout_text)
+    if cancellation and cancellation.signum:
+        execution = replace(execution, interrupted_signal=cancellation.signum, exit_code=-cancellation.signum)
     if provider == "pi" and diagnostics is None:
         diagnostics = parsed.diagnostics
+        staged = job_dir / "pending-report.txt"
         if execution.interrupted_signal is not None:
             diagnostics = {**(diagnostics or {}), "error": "cancelled"}
         elif execution.timed_out:
@@ -231,8 +246,13 @@ def run_worker(
                 "provider": "openrouter",
                 "task_id": pi_task_id,
             }
-        elif not diagnostics or (not diagnostics.get("error") and not spec.report_path.is_file()):
+        elif not diagnostics or (not diagnostics.get("error") and not staged.is_file()):
             diagnostics = {"error": "invalid_result"}
+        if staged.is_file() and (
+            (execution.exit_code == 0 and not diagnostics.get("error"))
+            or diagnostics.get("error") == "task_conflict"
+        ):
+            staged.rename(spec.report_path)
         if diagnostics.get("error") and execution.exit_code == 0:
             execution = replace(execution, exit_code=1)
     if parsed.usage is not None:
