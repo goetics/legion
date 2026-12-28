@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { tools } from "../../src/legion/worker/pi/tools.mjs";
+import { instructions, tools } from "../../src/legion/worker/pi/tools.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-tools-"));
 process.chdir(root);
@@ -77,6 +77,50 @@ try {
     await execute("edit", {path: "src/file", old: "original", new: "changed"});
     assert.equal(replaced, true);
     assert.equal(fs.readFileSync("locked", "utf8"), "locked");
+    assert.equal(fs.readFileSync("src/file", "utf8"), "changed");
+  } finally {
+    fs.renameSync = rename;
+  }
+  fs.symlinkSync("locked", "AGENTS.md");
+  assert.throws(() => instructions({instructions: ["AGENTS.md"], task: "Test"}));
+  fs.mkdirSync("nested");
+  fs.symlinkSync("../src", "nested/alias");
+  assert.throws(() => tools({readable: ["nested/alias/file"], owned: []}, {}));
+
+  // After exclusive creation, replace the entry and fail the descriptor check.
+  const fstat = fs.fstatSync;
+  let injected = false;
+  fs.fstatSync = function (fd, ...args) {
+    if (!injected && fs.existsSync("src/new")) {
+      injected = true;
+      fs.renameSync("locked", "src/new");
+      throw Error("injected failure");
+    }
+    return fstat.call(this, fd, ...args);
+  };
+  try {
+    await assert.rejects(execute("write", {path: "src/new", text: "new"}));
+    assert.equal(injected, true);
+    assert.equal(fs.readFileSync("src/new", "utf8"), "locked");
+  } finally {
+    fs.fstatSync = fstat;
+    if (fs.existsSync("src/new")) fs.renameSync("src/new", "locked");
+  }
+  // Trigger a failed rename after a replacement of the temporary entry.
+  fs.renameSync = function (from, to) {
+    if (to.endsWith("/file")) {
+      fs.renameSync = rename;
+      rename("locked", from);
+      throw Error("injected failure");
+    }
+    return rename.call(this, from, to);
+  };
+  try {
+    await assert.rejects(execute("edit", {path: "src/file", old: "changed", new: "bad"}));
+    const temp = fs.readdirSync("src").find(name => name.startsWith(".pi-"));
+    assert.ok(temp);
+    assert.equal(fs.readFileSync("src/" + temp, "utf8"), "locked");
+    rename("src/" + temp, "locked");
     assert.equal(fs.readFileSync("src/file", "utf8"), "changed");
   } finally {
     fs.renameSync = rename;

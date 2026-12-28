@@ -59,10 +59,8 @@ function writeNew(target, text, mode = 0o644) {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || stat.nlink !== 1) throw Error("invalid_file");
     fs.writeFileSync(fd, text);
-  } catch (error) {
-    fs.unlinkSync(target);
-    throw error;
   } finally {
+    // A failed job is quarantined. Unlinking by name could remove a replacement inode.
     fs.closeSync(fd);
   }
 }
@@ -74,14 +72,9 @@ function edit(file, old, value) {
     const temp = `${dir}/.pi-${randomUUID()}`;
     // Replace the directory entry instead of truncating a possibly linked inode.
     writeNew(temp, text.replace(old, () => value), stat.mode & 0o777);
-    try {
-      const current = fs.lstatSync(target);
-      if (current.dev !== stat.dev || current.ino !== stat.ino || current.nlink !== 1) throw Error();
-      fs.renameSync(temp, target);
-    } catch (error) {
-      fs.unlinkSync(temp);
-      throw error;
-    }
+    const current = fs.lstatSync(target);
+    if (current.dev !== stat.dev || current.ino !== stat.ino || current.nlink !== 1) throw Error();
+    fs.renameSync(temp, target);
   });
 }
 
