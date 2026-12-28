@@ -17,7 +17,6 @@ from legion.domain.errors import InvalidInputError, WorktreePolicyError
 from legion.domain.models import (
     DispatchState,
     Privacy,
-    Provider,
     RouteRequest,
     Sensitivity,
     SystemClock,
@@ -35,6 +34,9 @@ def main() -> None:
         (Privacy.PUBLIC, "false"),
     ):
         fixture_run(privacy, gate)
+    fixture_run(Privacy.PRIVATE, "true", direct=pi_policy.DIRECT_MODELS[0])
+    for model in pi_policy.DIRECT_MODELS[1:]:
+        fixture_run(Privacy.PRIVATE, "true", direct=model)
     test_cancellation("startup", signal.SIGTERM)
     test_cancellation("startup", signal.SIGINT)
     test_cancellation("request", signal.SIGTERM)
@@ -44,7 +46,9 @@ def main() -> None:
     fixture_run(Privacy.PUBLIC, "true", cancel="rename")
 
 
-def fixture_run(privacy: Privacy, gate: str, *, cancel: str = "") -> None:
+def fixture_run(
+    privacy: Privacy, gate: str, *, cancel: str = "", direct: pi_policy.PiModel | None = None
+) -> None:
     with tempfile.TemporaryDirectory(dir=os.environ.get("PI_FIXTURE_PARENT")) as tmp:
         root = Path(tmp)
         repo = root / "repo"
@@ -58,7 +62,7 @@ def fixture_run(privacy: Privacy, gate: str, *, cancel: str = "") -> None:
             ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base"],
         ):
             subprocess.run(["git", *args], cwd=repo, check=True)
-        model = pi_policy.MODELS[-1] if privacy is Privacy.PRIVATE else pi_policy.MODELS[2]
+        model = direct or (pi_policy.MODELS[-1] if privacy is Privacy.PRIVATE else pi_policy.MODELS[2])
         policy = {
             "model": model.id,
             "endpoint": model.tag,
@@ -71,8 +75,14 @@ def fixture_run(privacy: Privacy, gate: str, *, cancel: str = "") -> None:
             "no_byok": True,
             "accept_legal_exceptions": True,
         }
+        policy["free_only"] = True
+        which = pi_policy.shutil.which
+        if model.provider.value == "opencode":
+            pi_policy.shutil.which = lambda name: "/usr/bin/fixture" if name == "opencode" else which(name)
         service = LegionService(
-            config=LegionConfig(pi_private=policy), state_dir=root / "state", clock=SystemClock()
+            config=LegionConfig(pi_private=policy, pi_groq=policy, pi_opencode=policy),
+            state_dir=root / "state",
+            clock=SystemClock(),
         )
         decision = service.route(
             RouteRequest(
@@ -86,9 +96,9 @@ def fixture_run(privacy: Privacy, gate: str, *, cancel: str = "") -> None:
             )
         )
         assert decision.selected
-        assert decision.selected.provider is Provider.OPENROUTER
+        assert decision.selected.provider is model.provider
         assert decision.dispatch_id
-        os.environ["LEGION_OPENROUTER_API_KEY"] = "test-only"
+        os.environ[f"LEGION_{model.provider.value.upper()}_API_KEY"] = "test-only"
         fixture = Path(__file__).with_name("dispatch.mjs").resolve()
         original_rename = Path.rename
         try:
@@ -195,7 +205,10 @@ def fixture_run(privacy: Privacy, gate: str, *, cancel: str = "") -> None:
             assert result.check_result.ok
             assert result.usage
             assert result.usage.input_tokens == 300
-            assert result.usage.total_tokens == 330
+            if model.provider.value == "opencode":
+                assert result.usage.output_tokens == 30
+            else:
+                assert result.usage.total_tokens == 330
             assert result.usage.cost_usd == 0
             assert Path(result.report_path).read_text() == "Fixed.\n"
             assert (repo / "a.py").read_text() == "x = 1\n"
@@ -209,7 +222,8 @@ def fixture_run(privacy: Privacy, gate: str, *, cancel: str = "") -> None:
                 Path.rename = original_rename
             if cancel == "publish":
                 Path.is_file = original
-            os.environ.pop("LEGION_OPENROUTER_API_KEY")
+            pi_policy.shutil.which = which
+            os.environ.pop(f"LEGION_{model.provider.value.upper()}_API_KEY")
 
 
 def test_cancellation(phase: str, sig: signal.Signals) -> None:

@@ -1,6 +1,6 @@
 # Pi workers
 
-Legion routes and claims a dispatch, prepares the detached worktree, runs the child under its existing process-group timeout, checks the worktree and records usage. The upstream Pi Agent SDK runs the tool loop. Pi AI streams Chat Completions. See [ADR-002](adr/ADR-002-pi.md).
+Legion routes and claims a dispatch, prepares the detached worktree, runs the child under its existing process-group timeout, checks the worktree and records usage. The upstream Pi Agent SDK runs the OpenRouter and Groq tool loops. OpenCode uses its own isolated client for a single request. See [ADR-002](adr/ADR-002-pi.md).
 
 ## Installation and offline checks
 
@@ -37,7 +37,7 @@ uv run --no-sync legion worker models --privacy private --json
 uv run --no-sync legion worker models --model legion_pi_lightning --privacy public --json
 ```
 
-Discovery refreshes the public catalog, endpoint and ZDR feeds. Eligibility means the metadata passed. Account filters and upstream availability still apply. A public grant covers the prompt, instructions, files, tool results and any attachments. Check that scope before use.
+OpenRouter discovery refreshes the public catalog, endpoint and ZDR feeds. Direct providers report local eligibility and check availability at launch. Account filters and upstream availability still apply. A public grant covers the prompt, instructions, files, tool results and any attachments. Check that scope before use.
 
 This example assumes a disposable, committed public fixture containing `calc.py`, `api.py` and `checks.py`. Run from the Legion checkout. Keep the state directory outside the fixture.
 
@@ -83,7 +83,7 @@ max_tokens = 8192
 "/work/private/regulated" = "restricted"
 ```
 
-A private dispatch additionally requires an operator-reviewed endpoint agreement, a current strict ZDR match and request-level ZDR. Each inference attempt, including retries, checks expiry and refreshes the public ZDR row without credentials before reserving quota or sending the body. The only candidate is Decart GLM. Verify account-wide ZDR only, exclude safety retention, turn off response caching, logging and product improvement, disable BYOK, and explicitly accept documented legal exceptions. Confirm the exact endpoint's no-improvement terms. The following example is deliberately incomplete. A missing or expired approval blocks execution.
+A private OpenRouter dispatch requires an operator-reviewed endpoint agreement, a current strict ZDR match and request-level ZDR. Each inference attempt, including retries, checks expiry and refreshes the public ZDR row without credentials before reserving quota or sending the body. The only private OpenRouter route is Decart GLM. Verify account-wide ZDR only, exclude safety retention, turn off response caching, logging and product improvement, disable BYOK, and explicitly accept documented legal exceptions. Confirm the exact endpoint's no-improvement terms. The following example is deliberately incomplete. A missing or expired approval blocks execution.
 
 ```toml
 [pi.private]
@@ -131,7 +131,7 @@ The comparison uses a synthetic task and one repository instruction. Stock sizes
 
 ## Additional providers
 
-The table describes permitted use by endpoint. Private approval covers ordinary private code under the stated conditions. The Legion Pi worker supports OpenRouter only. Groq and OpenCode require their own clients and account controls.
+The table describes permitted use by endpoint. Private approval covers ordinary private code under the stated conditions. Use the same routed worker for all three services. Each account has separate approval and quota checks.
 
 | Service | Free endpoint | Allowed data | Sensitive? |
 |---|---|---|---|
@@ -143,8 +143,57 @@ The table describes permitted use by endpoint. Private approval covers ordinary 
 | OpenCode | Nemotron Lightning and Super VL, Big Pickle, Flint, Tidepool, Iceman, Muse Ember | Public only, retention or improvement exceptions | No |
 | OpenCode | MiMo-V2.6-Flash Free, Jev 1.13 Free | Public only pending endpoint review | No |
 
-The provider seam is the Pi AI provider factory, explicit model registry, preflight and transport policy. Keep the same agent, tools and worker lifecycle. Each new provider needs a fixed origin, credential binding, independent quota, pricing guard, endpoint approval and serialized-wire tests.
+### Groq and OpenCode
 
-[Groq](https://console.groq.com/docs/your-data) supports account ZDR for both GPT-OSS 120B and Qwen 3.8 27B. Pi 1.12.0 includes `groqProvider` with `GROQ_API_KEY`. The integration needs an independently verified free-only account or explicit billing authorization, authenticated model availability, 10 RPM, 100 requests/day and token ceilings. [Prompt caching](https://console.groq.com/docs/prompt-caching) lists GPT-OSS 120B and 20B with two-hour idle expiry. Confirm its ZDR interaction before private use. For private Qwen use, confirm that the active account has ZDR enabled. No per-request free price ceiling was verified.
+| Role | Exact model | Execution |
+|---|---|---|
+| legion_pi_qwen | qwen/qwen3.8-27b | Pi AI Groq provider, sequential tools |
+| legion_opencode_deepseek | opencode/deepseek-v4.1-flash-free | OpenCode CLI, single response |
+| legion_opencode_hy | opencode/hy4-flash-free | OpenCode CLI, single response |
 
-[OpenCode](https://opencode.ai/docs/console/models/) confirms ZDR and no training for `deepseek-v4.1-flash-free` and `hy4-flash-free`. Free chat requires OpenCode itself. Its privacy table excludes NVIDIA trials and Flint from private use. Batch requests and results can persist for about 30 days even when chat has ZDR. An independent OpenCode adapter would need explicit client authorization, local session controls, tool isolation and separate quota enforcement. Pi does not impersonate that client.
+Use the dispatch example above with the desired role in `--pi-model`. For private code set `--privacy private --sensitivity nonsensitive`. Inspect the exact route first.
+
+```sh
+legion worker models --model legion_pi_qwen --privacy private --repo . --json
+legion worker models --model legion_opencode_deepseek --privacy private --repo . --json
+legion worker models --model legion_opencode_hy --privacy private --repo . --json
+```
+
+Both providers require explicit `free_only = true` for an account verified to have no paid usage. Groq has no per-request zero-price cap. Confirm the account tier and disable paid billing before enabling it. For private use the same six approval flags as `[pi.private]` are required with a current date and the endpoint agreement. The following example deliberately blocks execution until the account and agreement are verified.
+
+```toml
+[pi]
+auth = "pi"
+
+[pi.groq]
+model = "qwen/qwen3.8-27b"
+endpoint = "groq"
+source = "https://console.groq.com/docs/your-data"
+verified_at = "YYYY-MM-DD"
+free_only = false
+no_training = false
+no_improvement = false
+zdr_only = false
+no_logging = false
+no_byok = false
+accept_legal_exceptions = false
+
+[pi.opencode]
+models = ["opencode/deepseek-v4.1-flash-free", "opencode/hy4-flash-free"]
+endpoint = "opencode"
+source = "https://opencode.ai/docs/console/models/"
+verified_at = "YYYY-MM-DD"
+free_only = false
+no_training = false
+no_improvement = false
+zdr_only = false
+no_logging = false
+no_byok = false
+accept_legal_exceptions = false
+```
+
+**Groq.** Use `auth = "pi"` for the Groq login or `auth = "legion"` with `LEGION_GROQ_API_KEY` or `GROQ_API_KEY`. The worker checks the authenticated models list, uses the fixed Groq origin and rechecks approval expiry on retries. [Groq data controls](https://console.groq.com/docs/your-data) require account ZDR for private code. The local quota uses the [free plan limits](https://console.groq.com/docs/rate-limits) of 10 requests/minute, 100/day and 8k tokens/minute, 200k/day. The reservation conservatively counts serialized request bytes plus up to 1,024 output tokens per call. Use small files. Actual limits depend on the account. GPT-OSS remains outside the registry pending [cache review](https://console.groq.com/docs/prompt-caching).
+
+**OpenCode.** Install `opencode` v2.6.7 on PATH and supply `LEGION_OPENCODE_API_KEY` or `OPENCODE_API_KEY` through Legion's secret source. [Free chat requires the OpenCode client](https://opencode.ai/docs/console/api/inference/). The worker uses `opencode run --standalone` with a fixed title, deny-all tools, isolated temporary home and in-memory database. The client receives only the authorized files and task through stdin. It returns a review or a JSON edit list. Legion applies exact replacements and exclusive creates through its existing file tools and runs the trusted gate. An extra step, nonzero cost, malformed edits or a failed gate blocks publication. The local reservation counts one client invocation. Client-internal retries and undisclosed upstream quotas are outside Legion's accounting. Promotional availability can change. Avoid batches.
+
+These routes require separate account attestations. Unlike OpenRouter, neither direct client exposes a live strict ZDR feed. Check account settings and renew the approval within 30 days. Never reuse an approval across providers.

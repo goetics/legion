@@ -12,7 +12,7 @@ from typing import Any
 
 from legion.config import LegionConfig, load_secret_env
 from legion.domain.errors import InvalidInputError
-from legion.domain.models import Privacy
+from legion.domain.models import Privacy, Provider
 from legion.worktree.guard import _git
 from legion.worktree.policy import validate_repo_rel_path
 
@@ -30,6 +30,7 @@ class PiModel:
     context: int = 1_000_000
     max_output: int = 65_536
     reasoning: str = "effort"
+    provider: Provider = Provider.OPENROUTER
 
 
 MODELS = (
@@ -54,8 +55,31 @@ MODELS = (
 )
 
 
+DIRECT_MODELS = (
+    PiModel("legion_pi_qwen", "qwen/qwen3.8-27b", "low", "groq", 131072, 16384, provider=Provider.GROQ),
+    PiModel(
+        "legion_opencode_deepseek",
+        "opencode/deepseek-v4.1-flash-free",
+        "low",
+        "opencode",
+        200000,
+        32000,
+        provider=Provider.OPENCODE,
+    ),
+    PiModel(
+        "legion_opencode_hy",
+        "opencode/hy4-flash-free",
+        "low",
+        "opencode",
+        1048576,
+        65536,
+        provider=Provider.OPENCODE,
+    ),
+)
+
+
 def resolve_model(slug: str) -> PiModel:
-    for model in MODELS:
+    for model in MODELS + DIRECT_MODELS:
         if slug in (model.id, model.role):
             return model
     raise InvalidInputError("Select a registered free Pi model or role")
@@ -88,7 +112,7 @@ def zero_price(pricing: object) -> bool:
 
 def approved(model: PiModel, policy: dict[str, Any]) -> bool:
     """An operator attests to the account settings and the exact endpoint agreement."""
-    if model.role != "legion_pi_glm" or not policy:
+    if (model.provider is Provider.OPENROUTER and model.role != "legion_pi_glm") or not policy:
         return False
     try:
         verified = date.fromisoformat(policy["verified_at"])
@@ -96,7 +120,15 @@ def approved(model: PiModel, policy: dict[str, Any]) -> bool:
         return False
     return (
         0 <= (datetime.now(UTC).date() - verified).days <= 30
-        and policy.get("model") == model.id
+        and (
+            policy.get("model") == model.id
+            or (
+                model.provider is Provider.OPENCODE
+                and "model" not in policy
+                and isinstance(policy.get("models"), list)
+                and model.id in policy["models"]
+            )
+        )
         and policy.get("endpoint") == model.tag
         and str(policy.get("source", "")).startswith("https://")
         and all(
@@ -111,6 +143,28 @@ def approved(model: PiModel, policy: dict[str, Any]) -> bool:
             )
         )
     )
+
+
+def endpoint_policy(model: PiModel, config: LegionConfig) -> dict[str, Any]:
+    if model.provider is Provider.GROQ:
+        return config.pi_groq
+    if model.provider is Provider.OPENCODE:
+        return config.pi_opencode
+    return config.pi_private
+
+
+def admission(model: PiModel, privacy: Privacy, config: LegionConfig) -> str | None:
+    policy = endpoint_policy(model, config)
+    if privacy not in {Privacy.PUBLIC, Privacy.PRIVATE}:
+        return "privacy_ineligible"
+    if privacy is Privacy.PRIVATE and not approved(model, policy):
+        return "privacy_ineligible: endpoint lacks current approval"
+    if model.provider is not Provider.OPENROUTER:
+        if policy.get("free_only") is not True:
+            return "no_free_endpoint: free account confirmation required"
+        if model.provider is Provider.OPENCODE and not shutil.which("opencode"):
+            return "missing_opencode"
+    return None
 
 
 def _records(data: object) -> list[dict[str, Any]]:
@@ -162,18 +216,59 @@ def eligibility(model: PiModel, endpoint: dict[str, Any], privacy: Privacy) -> s
 
 
 def inspect_models(
-    privacy: Privacy, *, model_id: str | None = None, policy: dict[str, Any] | None = None
+    privacy: Privacy,
+    *,
+    model_id: str | None = None,
+    policy: dict[str, Any] | None = None,
+    config: LegionConfig | None = None,
 ) -> list[dict[str, Any]]:
     """Join the exact endpoint pair. An absent ZDR row never implies a guarantee."""
     if privacy in {Privacy.LOCAL_ONLY, Privacy.RESTRICTED}:
         raise InvalidInputError("privacy_ineligible: external discovery disabled")
+    config = config or LegionConfig(pi_private=policy or {})
+    policy = config.pi_private
+    selected = resolve_model(model_id) if model_id else None
+    direct = []
+    for model in DIRECT_MODELS:
+        if selected and selected != model:
+            continue
+        agreement = endpoint_policy(model, config)
+        reason = admission(model, privacy, config)
+        verified = approved(model, agreement)
+        direct.append(
+            {
+                "model": model.id,
+                "role": model.role,
+                "provider": model.provider,
+                "endpoint": model.tag,
+                "context": model.context,
+                "max_output": model.max_output,
+                "tools": model.provider is Provider.GROQ,
+                "status": None,
+                "free": agreement.get("free_only") is True,
+                "zdr_listed": None,
+                "zdr_enforced": False,
+                "private_approval": verified,
+                "sources": [agreement["source"]] if verified else [],
+                "training": "no" if verified else "unknown",
+                "content_retention": "zdr" if verified else "unknown",
+                "product_improvement": "no" if verified else "unknown",
+                "policy_verified_at": agreement.get("verified_at") if verified else None,
+                "policy_stale": not verified,
+                "eligible": reason is None,
+                "reason": reason,
+                "availability": "checked at launch",
+            }
+        )
+    if selected in DIRECT_MODELS:
+        return direct
     try:
         catalog = _records(public_data("/models"))
         zdr = _records(public_data("/endpoints/zdr"))
         by_id = {m["id"]: m for m in catalog}
         results = []
         for model in MODELS:
-            if model_id and model != resolve_model(model_id):
+            if selected and model != selected:
                 continue
             row = by_id.get(model.id, {})
             endpoint = fetch_endpoint(model) if row else {}
@@ -213,18 +308,20 @@ def inspect_models(
                 }
             )
     except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+        if not selected and any(row["eligible"] for row in direct):
+            return direct
         raise InvalidInputError("OpenRouter capability discovery unavailable") from exc
-    return results
+    return results + direct
 
 
-def pi_auth(job_dir: Path) -> str | None:
+def pi_auth(job_dir: Path, provider: str = "openrouter") -> str | None:
     """Use Pi's read-only auth command outside the repository. Keep its output in memory."""
     binary = shutil.which("pi")
     if not binary or not Path(binary).is_absolute():
         return None
     try:
         result = subprocess.run(
-            [binary, "auth", "check", "--provider", "openrouter", "--no-refresh", "--json", "--credentials"],
+            [binary, "auth", "check", "--provider", provider, "--no-refresh", "--json", "--credentials"],
             cwd=job_dir,
             env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin"},
             stdin=subprocess.DEVNULL,
@@ -238,7 +335,7 @@ def pi_auth(job_dir: Path) -> str | None:
         data = json.loads(result.stdout)
         key = data["credentials"]
         if (
-            data["provider"] == "openrouter"
+            data["provider"] == provider
             and data["status"] == "ready"
             and isinstance(key, str)
             and key.strip()
@@ -267,8 +364,9 @@ def prepare(
     turns: int,
 ) -> tuple[dict[str, Any], str | None]:
     model = resolve_model(model_id)
-    if privacy not in {Privacy.PUBLIC, Privacy.PRIVATE}:
-        return {}, "privacy_ineligible"
+    reason = admission(model, privacy, config)
+    if reason:
+        return {}, reason.split(":")[0]
     if not RUNNER.is_file() or not (SDK / "node_modules/@earendil-works/pi-agent-core").is_dir():
         return {}, "missing_sdk"
     if (
@@ -297,34 +395,38 @@ def prepare(
         return {}, "untracked_instructions"
     if instructions.intersection(owned):
         return {}, "protected_instructions"
-    try:
-        if privacy is Privacy.PRIVATE and not (
-            approved(model, config.pi_private) and strict_zdr(model, public_data("/endpoints/zdr"))
-        ):
-            return {}, "privacy_ineligible"
-        error = eligibility(model, fetch_endpoint(model), Privacy.PUBLIC)
-    except OSError as exc:
-        return {}, "rate_limited" if str(exc) == "rate_limited" else "catalog_unavailable"
-    except (KeyError, TypeError, ValueError, AttributeError):
-        return {}, "catalog_unavailable"
-    if error:
-        return {}, error
-    if config.pi_auth == "pi":
-        key = pi_auth(job_dir)
+    policy = endpoint_policy(model, config)
+    if model.provider is Provider.OPENROUTER:
+        try:
+            if privacy is Privacy.PRIVATE and not strict_zdr(model, public_data("/endpoints/zdr")):
+                return {}, "privacy_ineligible"
+            error = eligibility(model, fetch_endpoint(model), Privacy.PUBLIC)
+        except OSError as exc:
+            return {}, "rate_limited" if str(exc) == "rate_limited" else "catalog_unavailable"
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return {}, "catalog_unavailable"
+        if error:
+            return {}, error
+    if config.pi_auth == "pi" and model.provider is not Provider.OPENCODE:
+        key = pi_auth(job_dir, model.provider.value)
         if not key:
             return {}, "pi_auth_unavailable"
     else:
-        key = load_secret_env(("LEGION_OPENROUTER_API_KEY", "OPENROUTER_API_KEY"))
+        name = model.provider.value.upper() + "_API_KEY"
+        key = load_secret_env(("LEGION_" + name, name))
     if not key:
         return {}, "missing_api_key"
+    if model.provider is Provider.OPENCODE:
+        turns = 1
     return {
         "private": privacy is Privacy.PRIVATE,
         "approvalExpiry": (
-            (date.fromisoformat(config.pi_private["verified_at"]) + timedelta(days=31)).isoformat()
+            (date.fromisoformat(policy["verified_at"]) + timedelta(days=31)).isoformat()
             if privacy is Privacy.PRIVATE
             else None
         ),
         "model": asdict(model),
+        "opencode": shutil.which("opencode") if model.provider is Provider.OPENCODE else None,
         "task": task,
         "taskId": task_id,
         "key": key,
@@ -336,5 +438,9 @@ def prepare(
         "context": config.pi_context,
         "maxTokens": config.pi_max_tokens,
         "report": str(job_dir / "report.txt"),
-        "db": str(state_dir.resolve() / "state/coord.sqlite3"),
+        "db": str(
+            state_dir.resolve()
+            / "state"
+            / ("coord.sqlite3" if model.provider is Provider.OPENROUTER else f"pi-{model.provider}.sqlite3")
+        ),
     }, None

@@ -7,7 +7,8 @@ const day = 86400000;
 // Reserve before each HTTP attempt, including retries. Crashed workers leave
 // a bounded reservation. A single state directory represents one account.
 export class Quota {
-  constructor(file, now = Date.now) {
+  constructor(file, now = Date.now, provider = "openrouter") {
+    this.groq = provider === "groq";
     this.now = now;
     this.db = new DatabaseSync(file);
     this.db.exec(`
@@ -16,9 +17,10 @@ export class Quota {
         started INTEGER NOT NULL, expires INTEGER NOT NULL, cooldown INTEGER NOT NULL DEFAULT 0
       );
     `);
+    if (this.groq) this.db.exec("CREATE TABLE IF NOT EXISTS groq_tokens (started INTEGER, tokens INTEGER)");
   }
 
-  reserve() {
+  reserve(tokens = 0) {
     const now = this.now();
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -29,8 +31,15 @@ export class Quota {
         FROM pi_requests
       `).get(now - minute, now);
       if (state.cooldown > now) throw Error("cooldown");
-      if (state.daily >= 50) throw Error("daily_quota");
-      if (state.rpm >= 20) throw Error("rate_limited");
+      if (state.daily >= (this.groq ? 100 : 50)) throw Error("daily_quota");
+      if (state.rpm >= (this.groq ? 10 : 20)) throw Error("rate_limited");
+      if (this.groq) {
+        this.db.prepare("DELETE FROM groq_tokens WHERE started < ?").run(now - day);
+        const used = this.db.prepare("SELECT sum(tokens) AS daily, sum(CASE WHEN started > ? THEN tokens END) AS minute FROM groq_tokens").get(now - minute);
+        if (used.daily + tokens > 200000) throw Error("daily_quota");
+        if (used.minute + tokens > 8000) throw Error("rate_limited");
+        this.db.prepare("INSERT INTO groq_tokens VALUES (?, ?)").run(now, tokens);
+      }
       if (state.active >= 2) throw Error("concurrency_limit");
       const row = this.db.prepare("INSERT INTO pi_requests(started, expires) VALUES (?, ?)").run(now, now + 120000);
       this.db.exec("COMMIT");
@@ -82,20 +91,24 @@ export function transport(options, stats, quota, send = fetch) {
     reservation = undefined;
   };
   async function request(url, init) {
-    if (String(url) !== "https://openrouter.ai/api/v1/chat/completions" || init.method !== "POST") {
+    const groq = options.model.provider === "groq";
+    const expected = groq ? "https://api.groq.com/openai/v1/chat/completions" : "https://openrouter.ai/api/v1/chat/completions";
+    if (String(url) !== expected || init.method !== "POST") {
       throw Error("invalid_endpoint");
     }
     for (let attempt = 0; ; attempt++) {
       if (init.signal?.aborted || stats.error === "cancelled") throw Error("cancelled");
       if (options.private) {
-        const permitted = await verifyPrivateEndpoint(options, send, init.signal).catch(() => false);
+        const permitted = groq ? Date.parse(options.approvalExpiry) > Date.now()
+          : await verifyPrivateEndpoint(options, send, init.signal).catch(() => false);
         if (init.signal?.aborted || stats.error === "cancelled") throw Error("cancelled");
         if (!permitted) {
           stats.error = "privacy_ineligible";
           throw Error(stats.error);
         }
       }
-      reservation = quota.reserve();
+      const tokens = groq ? Buffer.byteLength(init.body) + JSON.parse(init.body).max_completion_tokens : 0;
+      reservation = quota.reserve(tokens);
       stats.requests++;
       const response = await send(url, {
         ...init, redirect: "error", signal: AbortSignal.any([init.signal, AbortSignal.timeout(90000)].filter(Boolean)),

@@ -985,7 +985,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.worker_action == "models":
                 config = load_config(args.config)
                 privacy = config.effective_privacy(Privacy(args.privacy), args.repo)
-                rows = pi_policy.inspect_models(privacy, model_id=args.model, policy=config.pi_private)
+                rows = pi_policy.inspect_models(privacy, model_id=args.model, config=config)
                 _print_json({"privacy": privacy, "models": rows})
                 return EXIT_OK
             return _run_worker(args, clock)

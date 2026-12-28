@@ -20,7 +20,12 @@ class Provider(StrEnum):
     OPENAI = "openai"
     PRIME = "prime"
     OPENROUTER = "openrouter"
+    GROQ = "groq"
+    OPENCODE = "opencode"
     LOCAL = "local"
+
+
+PI_PROVIDERS = frozenset({Provider.OPENROUTER, Provider.GROQ, Provider.OPENCODE})
 
 
 class QuotaProvider(StrEnum):

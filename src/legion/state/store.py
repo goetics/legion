@@ -15,6 +15,7 @@ from pathlib import Path
 from legion.config import LegionConfig
 from legion.domain.errors import ExecPolicyError, InvalidInputError, StorageError
 from legion.domain.models import (
+    PI_PROVIDERS,
     CandidateEvaluation,
     Clock,
     DispatchRecord,
@@ -1018,9 +1019,9 @@ class CoordStore:
             disp = self._row_to_dispatch(row)
 
             if (
-                disp.provider is Provider.OPENROUTER
+                disp.provider in PI_PROVIDERS
                 and disp.kind is TaskKind.CODE_REVIEW
-                and disp.author_provider in {None, Provider.OPENROUTER}
+                and disp.author_provider in {None, disp.provider}
             ):
                 raise ExecPolicyError("Pi review requires a recorded independent author provider")
             if disp.state is not DispatchState.PENDING:

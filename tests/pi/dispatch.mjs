@@ -19,6 +19,19 @@ const calls = [
   { name: "edit", arguments: { path: "a.py", old: "x = 1", new: "x = 2" } },
 ];
 const stats = await run(options, async (url, init) => {
+  if (options.model.provider === "groq") {
+    if (url === "https://api.groq.com/openai/v1/models") {
+      return Response.json({data: [{id: options.model.id, active: true}]});
+    }
+    if (url !== "https://api.groq.com/openai/v1/chat/completions" || init.redirect !== "error") {
+      throw Error("unexpected endpoint");
+    }
+    const request = JSON.parse(init.body);
+    if (request.provider || request.model !== "qwen/qwen3.8-27b" || request.max_completion_tokens > 1024 ||
+        request.reasoning_effort !== "low" || request.stream_options?.include_usage !== true) {
+      throw Error("invalid Groq request");
+    }
+  }
   if (url.endsWith("/key")) return Response.json({data: {}});
   if (url.endsWith("/endpoints/zdr")) {
     if (init.headers?.Authorization || init.body) throw Error("metadata disclosure");
@@ -40,7 +53,7 @@ const stats = await run(options, async (url, init) => {
   if (body.model !== options.model.id || !body.messages[0].content.includes("Avoid changing tests.")) {
     throw Error("bad request");
   }
-  if (options.private && (body.provider.zdr !== true || body.provider.data_collection !== "deny" ||
+  if (options.model.provider === "openrouter" && options.private && (body.provider.zdr !== true || body.provider.data_collection !== "deny" ||
       body.provider.allow_fallbacks !== false || body.provider.only[0] !== options.model.tag)) {
     throw Error("privacy policy failed");
   }
@@ -54,6 +67,16 @@ const stats = await run(options, async (url, init) => {
   };
   return new Response("data: " + JSON.stringify(response) + "\n\ndata: [DONE]\n\n",
     {headers: {"content-type": "text/event-stream"}});
+}, (opts, input) => {
+  if (!input.includes("Avoid changing tests.") || !input.includes("x = 1") ||
+      input.includes(opts.key) || !opts.model.id.endsWith("-free")) throw Error("invalid input");
+  const events = [
+    ["step_start", {}],
+    ["text", {text: JSON.stringify({report: "Fixed.", edits: [{path: "a.py", old: "x = 1", new: "x = 2"}]})}],
+    ["step_finish", {reason: "stop", cost: 0, tokens: {input: 300, output: 30}}],
+  ];
+  return {status: 0, stdout: events.map(([type, part]) =>
+    JSON.stringify({type, sessionID: "fixture", part: {messageID: "msg", ...part}})).join("\n")};
 });
 console.log(JSON.stringify(stats));
 process.exitCode = stats.error ? 1 : 0;

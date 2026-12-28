@@ -14,6 +14,7 @@ from legion.config import LegionConfig
 from legion.domain.errors import InvalidInputError, NoEligibleProviderError, QuotaPollError
 from legion.domain.models import (
     BPS_SCALE,
+    PI_PROVIDERS,
     SCHEMA_VERSION,
     AssuranceTier,
     AttemptEvent,
@@ -54,7 +55,6 @@ _MAX_ERROR_DIAGNOSTIC_BYTES = 512
 
 _WORKER_PROVIDER_MAP: dict[WorkerProvider, tuple[Provider, str]] = {
     "prime": (Provider.PRIME, "prime-agent"),
-    "pi": (Provider.OPENROUTER, "pi-runner"),
     "codex": (Provider.OPENAI, "codex"),
     "agy": (Provider.GOOGLE, "agy"),
 }
@@ -430,25 +430,37 @@ class LegionService:
                 or norm_sensitivity is not Sensitivity.NONSENSITIVE
             ):
                 raise NoEligibleProviderError("privacy_ineligible: Pi requires nonsensitive scope")
-            if privacy is Privacy.PRIVATE and not self._config.pi_private:
-                raise NoEligibleProviderError("privacy_ineligible: no current private approval")
             if norm_kind not in {TaskKind.IMPLEMENTATION, TaskKind.CODE_REVIEW}:
                 raise NoEligibleProviderError("unsupported Pi task kind")
-            if norm_kind is TaskKind.CODE_REVIEW and request.author_provider in {None, Provider.OPENROUTER}:
+            if norm_kind is TaskKind.CODE_REVIEW and request.author_provider is None:
                 raise NoEligibleProviderError("Pi review requires an independent author provider")
             if request.pi_model == "auto":
-                rows = pi_policy.inspect_models(privacy, policy=self._config.pi_private)
-                available = [r for r in rows if r["eligible"] and r["role"] != "legion_pi_particle"]
+                if privacy is Privacy.PRIVATE and not any(
+                    pi_policy.admission(m, privacy, self._config) is None
+                    for m in pi_policy.MODELS + pi_policy.DIRECT_MODELS
+                ):
+                    raise NoEligibleProviderError("privacy_ineligible: no current private approval")
+                rows = pi_policy.inspect_models(privacy, config=self._config)
+                available = [
+                    r
+                    for r in rows
+                    if r["eligible"]
+                    and r["role"] != "legion_pi_particle"
+                    and (norm_kind != TaskKind.CODE_REVIEW or r["provider"] != request.author_provider)
+                ]
                 if not available:
                     raise NoEligibleProviderError("no_free_endpoint: no eligible endpoint")
                 model = pi_policy.resolve_model(available[0]["model"])
             else:
                 model = pi_policy.resolve_model(request.pi_model)
-            if privacy is Privacy.PRIVATE and not pi_policy.approved(model, self._config.pi_private):
-                raise NoEligibleProviderError("privacy_ineligible: endpoint lacks current approval")
+            if norm_kind is TaskKind.CODE_REVIEW and request.author_provider is model.provider:
+                raise NoEligibleProviderError("Pi review requires an independent author provider")
+            reason = pi_policy.admission(model, privacy, self._config)
+            if reason:
+                raise NoEligibleProviderError(reason)
             resolution = ModelResolution(
                 role=model.role,
-                provider=Provider.OPENROUTER,
+                provider=model.provider,
                 model=model.id,
                 effort=model.effort,
                 harness_alias="pi-runner",
@@ -673,7 +685,7 @@ class LegionService:
             raise InvalidInputError("privacy_ineligible: execution policy changed")
         if target_disp.repo and Path(target_disp.repo).resolve() != (cwd or Path.cwd()).resolve():
             raise InvalidInputError("Dispatch repository mismatch")
-        if target_disp.provider is Provider.OPENROUTER:
+        if target_disp.provider in PI_PROVIDERS:
             raise InvalidInputError("Pi dispatches require worker run")
         allowed_bins = self._config.allowed_binaries_for(target_disp.provider)
         cmd_basename = Path(cmd[0]).name
@@ -912,8 +924,12 @@ class LegionService:
         if dispatch_id is None and lease_id is None:
             raise InvalidInputError("Either dispatch_id or lease_id is required")
 
-        expected_provider, binary_name = _WORKER_PROVIDER_MAP[provider]
         existing = self._store.get_dispatch(dispatch_id=dispatch_id, lease_id=lease_id)
+        if provider == "pi":
+            pi_model = pi_policy.resolve_model(existing.model)
+            expected_provider, binary_name = pi_model.provider, "pi-runner"
+        else:
+            expected_provider, binary_name = _WORKER_PROVIDER_MAP[provider]
         if existing.provider is not expected_provider:
             raise InvalidInputError(
                 f"Worker provider {provider!r} does not match dispatch {existing.dispatch_id!r} "
@@ -936,10 +952,7 @@ class LegionService:
                 raise InvalidInputError("Unsupported Pi dispatch kind")
             if (mode == "review") != (existing.kind is TaskKind.CODE_REVIEW):
                 raise InvalidInputError("Pi worker mode does not match dispatch kind")
-            if (
-                existing.harness_alias != binary_name
-                or existing.role != pi_policy.resolve_model(existing.model).role
-            ):
+            if existing.harness_alias != binary_name or existing.role != pi_model.role:
                 raise InvalidInputError("Invalid Pi dispatch binding")
             if not dispatch_id or (mode == "implement" and (not owned_paths or not gate_cmd)):
                 raise InvalidInputError("Pi implementation needs a dispatch, ownership and a trusted gate")

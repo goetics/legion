@@ -209,7 +209,12 @@ def run_worker(
         except StartupInterruptedError:
             error = "cancelled"
         if error:
-            diagnostics = {"error": error, "model": model, "provider": "openrouter", "task_id": pi_task_id}
+            diagnostics = {
+                "error": error,
+                "model": model,
+                "provider": pi_policy.resolve_model(model or "").provider,
+                "task_id": pi_task_id,
+            }
         else:
             options["report"] = str(job_dir / "pending-report.txt")
             spec = replace(spec, stdin_text=json.dumps(options))
@@ -241,7 +246,7 @@ def run_worker(
             diagnostics = {
                 "error": "timeout",
                 "model": model,
-                "provider": "openrouter",
+                "provider": pi_policy.resolve_model(model or "").provider,
                 "task_id": pi_task_id,
             }
         elif not diagnostics or (not diagnostics.get("error") and not staged.is_file()):

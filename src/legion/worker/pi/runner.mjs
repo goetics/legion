@@ -1,8 +1,10 @@
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 import { Agent } from "@earendil-works/pi-agent-core";
+import { groqProvider } from "@earendil-works/pi-ai/providers/groq";
 import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
 import { instructions, tools, verify } from "./tools.mjs";
+import { runOpenCode } from "./opencode.mjs";
 import { Quota, transport } from "./quota.mjs";
 
 const bytes = value => Buffer.byteLength(JSON.stringify(value));
@@ -34,10 +36,14 @@ function usage(raw, stats) {
 }
 
 function payload(options, stats, system, context, params) {
-  if (params.model !== options.model.id || params.model.includes("~") || !params.model.endsWith(":free")) {
+  const groq = options.model.provider === "groq";
+  if (params.model !== options.model.id || params.model.includes("~") || (!groq && !params.model.endsWith(":free"))) {
     throw Error("invalid_model");
   }
-  const body = {
+  const body = groq ? {
+    ...params, max_tokens: undefined, max_completion_tokens: Math.min(1024, options.maxTokens),
+    reasoning_effort: options.model.effort, stream_options: {include_usage: true},
+  } : {
     ...params, max_completion_tokens: undefined, max_tokens: options.maxTokens,
     provider: {
       only: [options.model.tag], allow_fallbacks: false, require_parameters: true,
@@ -51,6 +57,7 @@ function payload(options, stats, system, context, params) {
   };
   const inputBytes = bytes(body.messages) + bytes(body.tools ?? []);
   if (JSON.stringify(body).includes(options.key)) throw Error("credential_in_input");
+  if (groq && bytes(body) + body.max_completion_tokens > 8000) throw Error("context_overflow");
   if (inputBytes + options.maxTokens > options.context || stats.requests >= options.turns) {
     throw Error(stats.requests >= options.turns ? "turn_limit" : "context_overflow");
   }
@@ -66,19 +73,39 @@ function payload(options, stats, system, context, params) {
   return body;
 }
 
-export async function run(options, send = fetch) {
+export async function run(options, send = fetch, executeClient) {
+  const origin = options.model.provider ?? "openrouter";
   const stats = {
-    runner: "pi-runner", provider: "openrouter", model: options.model.id, endpoint: options.model.tag,
+    runner: "pi-runner", provider: origin, model: options.model.id, endpoint: options.model.tag,
     task_id: options.taskId, requests: 0, retries: 0, rate_limits: 0, tool_calls: 0, tool_errors: 0,
     verifications: 0, verified: null, error: null, usage: {}, first_token_ms: null, input_by_turn: [],
   };
   const start = performance.now();
-  const provider = openrouterProvider();
+  if (origin === "opencode") {
+    const quota = new Quota(options.db, Date.now, origin);
+    try {
+      await runOpenCode(options, stats, quota, executeClient);
+    } catch (error) {
+      const codes = ["authentication", "no_eligible_endpoint", "task_conflict", "unsupported_opencode", "invalid_model", "opencode_failed", "timeout",
+        "incomplete_stream", "unexpected_session", "unexpected_charge", "missing_usage",
+        "unexpected_event", "tool_error", "credential_in_input", "credential_in_output",
+        "context_overflow", "privacy_ineligible", "invalid_result", "verification_failed",
+        "daily_quota", "rate_limited", "cooldown", "concurrency_limit"];
+      stats.error = codes.includes(error.message) ? error.message : "opencode_failed";
+    } finally {
+      quota.close();
+      stats.duration_ms = Math.round(performance.now() - start);
+    }
+    return stats;
+  }
+  const groq = origin === "groq";
+  const provider = groq ? groqProvider() : openrouterProvider();
   const model = provider.getModels().find(m => m.id === options.model.id);
-  if (!model || model.api !== "openai-completions" || Object.values(model.cost).some(v => v !== 0)) {
+  if (!model || model.api !== "openai-completions" || !["openrouter", "groq"].includes(origin) ||
+      (groq ? model.id !== "qwen/qwen3.8-27b" : Object.values(model.cost).some(v => v !== 0))) {
     return { ...stats, error: "invalid_model" };
   }
-  const quota = new Quota(options.db);
+  const quota = new Quota(options.db, Date.now, origin);
   const io = transport(options, stats, quota, send);
   let agent;
   const cancel = () => {
@@ -93,7 +120,8 @@ export async function run(options, send = fetch) {
   let invalid;
   const fail = code => { stats.error ??= code; };
   try {
-    const response = await send("https://openrouter.ai/api/v1/key", {
+    const url = groq ? "https://api.groq.com/openai/v1/models" : "https://openrouter.ai/api/v1/key";
+    const response = await send(url, {
       method: "GET",
       headers: { Authorization: "Bearer " + options.key }, redirect: "error", signal: AbortSignal.timeout(8000),
     });
@@ -103,11 +131,15 @@ export async function run(options, send = fetch) {
       return stats;
     }
     const account = (await response.json()).data;
-    if (!account || typeof account !== "object" || Array.isArray(account)) {
+    if (groq && (!Array.isArray(account) || !account.some(m => m?.id === model.id && m.active === true))) {
+      fail("no_eligible_endpoint");
+      return stats;
+    }
+    if (!groq && (!account || typeof account !== "object" || Array.isArray(account))) {
       fail("quota_unavailable");
       return stats;
     }
-    const daily = account.free_model_daily_requests;
+    const daily = groq ? undefined : account.free_model_daily_requests;
     if (Number.isSafeInteger(daily?.remaining)) {
       stats.daily_remaining = daily.remaining;
       if (daily.remaining <= 0) {

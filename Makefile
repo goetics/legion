@@ -12,4 +12,5 @@ check:
 check-pi: check
 	node --no-warnings tests/pi/tools.mjs
 	node --no-warnings tests/pi/replay.mjs
+	node --no-warnings tests/pi/direct.mjs
 	uv run --no-sync python tests/pi/integration.py

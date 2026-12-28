@@ -61,6 +61,8 @@ _DEFAULT_AFFINITY: dict[tuple[QuotaProvider, TaskKind], float] = {
 _DEFAULT_EXEC_ALLOWED_BINARIES: dict[Provider, tuple[str, ...]] = {
     Provider.PRIME: ("prime-agent",),
     Provider.OPENROUTER: ("pi-runner",),
+    Provider.GROQ: ("pi-runner",),
+    Provider.OPENCODE: ("pi-runner",),
     Provider.OPENAI: ("codex",),
     Provider.GOOGLE: ("agy",),
     Provider.LOCAL: (),
@@ -242,6 +244,8 @@ class LegionConfig:
     privacy_paths: dict[Path, Privacy] = field(default_factory=dict)
     pi_auth: Literal["legion", "pi"] = "legion"
     pi_private: dict[str, Any] = field(default_factory=dict)
+    pi_groq: dict[str, Any] = field(default_factory=dict)
+    pi_opencode: dict[str, Any] = field(default_factory=dict)
     pi_context: int = 65536
     pi_max_tokens: int = 8192
 
@@ -473,8 +477,8 @@ def load_config(path: Path | None = None) -> LegionConfig:
             or set(privacy) - {"default", "workspaces", "repositories"}
         ):
             raise ConfigError("Invalid privacy configuration")
-        if set(pi) - {"auth", "context", "max_tokens", "private"} or not isinstance(
-            pi.get("private", {}), dict
+        if set(pi) - {"auth", "context", "max_tokens", "private", "groq", "opencode"} or any(
+            not isinstance(pi.get(name, {}), dict) for name in ("private", "groq", "opencode")
         ):
             raise ConfigError("Invalid Pi configuration")
         if pi.get("auth", "legion") not in ("legion", "pi"):
@@ -500,6 +504,8 @@ def load_config(path: Path | None = None) -> LegionConfig:
         privacy_paths=paths,
         pi_auth=pi.get("auth", "legion"),
         pi_private=pi.get("private", {}),
+        pi_groq=pi.get("groq", {}),
+        pi_opencode=pi.get("opencode", {}),
         pi_context=_get_positive_int(pi, "context", 65536, minimum=1024),
         pi_max_tokens=_get_positive_int(pi, "max_tokens", 8192, minimum=1),
         cache_ttl_sec=_get_positive_int(quota_sec, "cache_ttl_sec", 60, minimum=0),
