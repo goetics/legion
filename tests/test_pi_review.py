@@ -12,7 +12,7 @@ import time
 import pytest
 
 from legion.config import LegionConfig
-from legion.domain.errors import InvalidInputError, NoEligibleProviderError
+from legion.domain.errors import ExecPolicyError, InvalidInputError, NoEligibleProviderError
 from legion.domain.models import (
     DispatchState,
     Privacy,
@@ -73,6 +73,45 @@ def test_pi_dispatch_kind_and_independent_review(tmp_path):
                 owned_paths=["a.py"],
                 gate_cmd="true",
             )
+
+
+@pytest.mark.parametrize("author", [None, Provider.OPENROUTER])
+def test_review_receipt_requires_independent_author(tmp_path, author):
+    svc = service(tmp_path)
+    decision = svc.route(request(TaskKind.CODE_REVIEW, author=Provider.PRIME))
+    assert svc.get_dispatch(dispatch_id=decision.dispatch_id).author_provider == Provider.PRIME
+    with sqlite3.connect(tmp_path / "state/coord.sqlite3") as db:
+        db.execute(
+            "UPDATE dispatches SET author_provider=? WHERE dispatch_id=?", (author, decision.dispatch_id)
+        )
+    with pytest.raises(ExecPolicyError, match="independent"):
+        svc.run_worker_dispatch(
+            dispatch_id=decision.dispatch_id, repo_root=tmp_path, provider="pi", mode="review", task="Review"
+        )
+    assert svc.get_dispatch(dispatch_id=decision.dispatch_id).state == DispatchState.PENDING
+
+
+def test_legacy_local_null_never_upgrades_to_public(tmp_path):
+    svc = service(tmp_path)
+    first = svc.route(RouteRequest("campaign", "task", "1", TaskKind.IMPLEMENTATION, Sensitivity.LOCAL_ONLY))
+    with sqlite3.connect(tmp_path / "state/coord.sqlite3") as db:
+        db.execute("UPDATE dispatches SET privacy=NULL WHERE dispatch_id=?", (first.dispatch_id,))
+    second = svc.route(request(TaskKind.IMPLEMENTATION, model=None, attempt="2"))
+    assert second.selected.provider == Provider.LOCAL
+    with pytest.raises(NoEligibleProviderError, match="privacy_ineligible"):
+        svc.route(request(TaskKind.IMPLEMENTATION, attempt="3"))
+    with pytest.raises(InvalidInputError, match="Unverified parent"):
+        svc.route(
+            RouteRequest(
+                "campaign",
+                "child",
+                "1",
+                TaskKind.IMPLEMENTATION,
+                Sensitivity.NONSENSITIVE,
+                parent_dispatch_id=first.dispatch_id,
+                privacy=Privacy.PUBLIC,
+            )
+        )
 
 
 @pytest.mark.parametrize("provider", [Provider.PRIME, Provider.OPENAI, Provider.GOOGLE])

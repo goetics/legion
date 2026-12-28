@@ -368,6 +368,7 @@ class DispatchRecord:
     created_at_utc: datetime
     privacy: Privacy | None = None
     repo: str | None = None
+    author_provider: Provider | None = None
     started_at_utc: datetime | None = None
     finished_at_utc: datetime | None = None
     exit_code: int | None = None
@@ -402,6 +403,7 @@ class DispatchRecord:
             "exit_code": self.exit_code,
             "duration_sec": round(self.duration_sec, 3) if self.duration_sec is not None else None,
             "cmd_basename": self.cmd_basename,
+            "author_provider": self.author_provider,
             "privacy": self.privacy,
             "input_tokens": self.input_tokens,
             "cached_input_tokens": self.cached_input_tokens,

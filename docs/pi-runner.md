@@ -53,7 +53,7 @@ Correct the offset in total and verify the empty and nonempty cases.
 TASK
 ```
 
-Use a fresh attempt ID for each new run. `--pi-model` accepts a registered exact ID, role or `auto`. Auto checks current metadata and prefers Nemotron. A worker override must match the dispatch. `legion exec` cannot execute Pi dispatches. A review requires `--kind CODE_REVIEW --author-provider` with an independent author and `--mode review`. Supply only explicitly readable files. Omit paths for supplied-context analysis. Use `legion worktree patch` after successful checks.
+Use a fresh attempt ID for each new run. `--pi-model` accepts a registered exact ID, role or `auto`. Auto checks current metadata and prefers Nemotron. A worker override must match the dispatch. `legion exec` cannot execute Pi dispatches. A review requires `--kind CODE_REVIEW --author-provider` with an independent author and `--mode review`. Legion checks the persisted author when claiming the dispatch. Older review receipts without an author require a new attempt. Supply only explicitly readable files. Omit paths for supplied-context analysis. Use `legion worktree patch` after successful checks.
 
 | Role | OpenRouter model | Reasoning | Initial assignment |
 |---|---|---|---|
@@ -107,7 +107,7 @@ The gate is an operator-supplied trusted command in a read-only workspace with i
 
 The JSON result contains diagnostics and normal Legion usage. The final answer lives in `report.txt`. Prompt, reasoning and tool bodies stay out of normal logs. Input tokens include cached tokens. Output includes reasoning. Missing fields stay unknown. Prompt estimates divide serialized UTF-8 bytes by four, rounded up. A conservative byte ceiling protects context. There is no automatic summarization.
 
-The same Legion state directory coordinates account reservations across processes. Local limits are two concurrent requests, 20/minute and 50 per rolling day. The authenticated key check can lower the task budget. Default timeout is 300 seconds, maximum 30 requests, 15 by default. Only pre-stream 502/503/504 responses get up to two jittered retries. A 429 imposes a shared cooldown respecting Retry-After. SIGTERM and SIGINT cancel the worker and reap its process group. A timeout, missing usage, malformed tool call, refusal, incomplete stream or gate failure terminates the run. Inspect `diagnostics.error` before scheduling a new attempt. A 404 can mean the provider cannot satisfy the combined privacy, price and capability filters.
+The same Legion state directory coordinates account reservations across processes. Local limits are two concurrent requests, 20/minute and 50 per rolling day. The authenticated key check can lower the task budget. Default timeout is 300 seconds, maximum 30 requests, 15 by default. Only pre-stream 502/503/504 responses get up to two jittered retries. A 429 imposes a shared cooldown respecting Retry-After. SIGTERM and SIGINT cancel the dispatch during startup or execution and reap its process group. Failed worktrees retain partial files for diagnosis. The runner never unlinks a failed write by name. Only a completed worker publishes its staged report. A timeout, missing usage, malformed tool call, refusal, incomplete stream or gate failure terminates the run. Inspect `diagnostics.error` before scheduling a new attempt. A 404 can mean the provider cannot satisfy the combined privacy, price and capability filters.
 
 ## Evaluation
 

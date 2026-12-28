@@ -233,6 +233,7 @@ class CoordStore:
                 disp_cols = {r["name"] for r in conn.execute("PRAGMA table_info(dispatches)").fetchall()}
                 for col_name, col_type in (
                     ("privacy", "TEXT"),
+                    ("author_provider", "TEXT"),
                     ("repo", "TEXT"),
                     ("input_tokens", "INTEGER"),
                     ("cached_input_tokens", "INTEGER"),
@@ -720,8 +721,8 @@ class CoordStore:
                 INSERT INTO dispatches (
                     dispatch_id, lease_id, campaign_id, task_id, attempt_id,
                     kind, provider, model, harness_alias, role, effort,
-                    state, created_at_utc, request_fingerprint, privacy, repo
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    state, created_at_utc, request_fingerprint, privacy, repo, author_provider
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     dispatch_id,
@@ -740,6 +741,7 @@ class CoordStore:
                     fingerprint,
                     request.privacy,
                     request.repo,
+                    request.author_provider,
                 ),
             )
             created_lease = LeaseRecord(
@@ -832,6 +834,7 @@ class CoordStore:
             provider=Provider(row["provider"]),
             privacy=Privacy(row["privacy"]) if row["privacy"] else None,
             repo=row["repo"],
+            author_provider=Provider(row["author_provider"]) if row["author_provider"] else None,
             model=str(row["model"]),
             harness_alias=str(row["harness_alias"]),
             role=str(row["role"]),
@@ -936,8 +939,8 @@ class CoordStore:
                 INSERT INTO dispatches (
                     dispatch_id, lease_id, campaign_id, task_id, attempt_id,
                     kind, provider, model, harness_alias, role, effort,
-                    state, created_at_utc, request_fingerprint, privacy, repo
-                ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    state, created_at_utc, request_fingerprint, privacy, repo, author_provider
+                ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     dispatch_id,
@@ -955,6 +958,7 @@ class CoordStore:
                     fingerprint,
                     request.privacy,
                     request.repo,
+                    request.author_provider,
                 ),
             )
             return dispatch_id, False
@@ -1013,6 +1017,12 @@ class CoordStore:
             row = self._select_dispatch_row(conn, dispatch_id=dispatch_id, lease_id=lease_id)
             disp = self._row_to_dispatch(row)
 
+            if (
+                disp.provider is Provider.OPENROUTER
+                and disp.kind is TaskKind.CODE_REVIEW
+                and disp.author_provider in {None, Provider.OPENROUTER}
+            ):
+                raise ExecPolicyError("Pi review requires a recorded independent author provider")
             if disp.state is not DispatchState.PENDING:
                 raise ExecPolicyError(
                     f"Dispatch {disp.dispatch_id!r} cannot be executed in state {disp.state.value!r}"

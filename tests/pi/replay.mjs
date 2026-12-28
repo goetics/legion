@@ -43,15 +43,17 @@ async function replay(responses, overrides = {}) {
     }
     if (url.endsWith("/endpoints/zdr")) {
       assert.equal(init.headers?.Authorization, undefined);
+      if (overrides.feedStatus) return new Response("{}", {status: overrides.feedStatus});
       return Response.json({data:[{
         tag: "decart/fp4", model_id: "z-ai/glm-5.3:free", safety_retention: overrides.unsafeAfter === bodies.length,
         supports_implicit_caching: false, status: 0, pricing: {prompt: "0", completion: "0"},
+        ...overrides.endpoint,
         context_length: 1048576, max_completion_tokens: 943718,
         supported_parameters: ["tools", "max_tokens", "temperature", "top_p", "reasoning", "reasoning_effort"],
       }]});
     }
     bodies.push(JSON.parse(init.body));
-    if (overrides.db === "cancel.db") process.emit("SIGTERM");
+    overrides.afterSend?.();
     return responses.shift();
   });
   assert.equal(JSON.stringify(stats).includes(config.key), false);
@@ -121,7 +123,7 @@ try {
     assert.equal(body.provider.data_collection, "deny");
     assert.equal(body.provider.allow_fallbacks, false);
     assert.deepEqual(body.provider.only, ["decart/fp4"]);
-    assert.equal(body.provider.max_price.prompt, "0");
+    assert.deepEqual(body.provider.max_price, {prompt: "0", completion: "0", request: "0"});
   }
   for (const first of [
     call("read", {path: "a.py"}, "z-ai/glm-5.3:free"),
@@ -134,6 +136,28 @@ try {
     assert.equal(result.stats.requests, 1);
     assert.equal(result.bodies.length, 1);
     assert.equal(fs.existsSync("denied.txt"), false);
+  }
+  for (const changes of [
+    {feedStatus: 503}, {feedStatus: 302}, {endpoint: {pricing: {prompt: "0", completion: "0.01"}}},
+    {endpoint: {pricing: {prompt: "0", completion: "0", request: "1"}}},
+    {endpoint: {pricing: {prompt: "0"}}}, {endpoint: {supports_implicit_caching: true}},
+  ]) {
+    const result = await replay([done()], {...privateOptions, ...changes});
+    assert.equal(result.stats.error, "privacy_ineligible");
+    assert.equal(result.stats.requests, 0);
+  }
+  const realNow = Date.now;
+  let clock = realNow();
+  try {
+    Date.now = () => clock;
+    const result = await replay([call("read", {path: "a.py"}, privateOptions.model.id), done()], {
+      ...privateOptions, db: "expiry.db", approvalExpiry: new Date(clock + 1000).toISOString(),
+      afterSend: () => { clock += 2000; },
+    });
+    assert.equal(result.stats.error, "privacy_ineligible");
+    assert.equal(result.stats.requests, 1);
+  } finally {
+    Date.now = realNow;
   }
   const expired = await replay([done()], {...privateOptions, approvalExpiry: "2000-01-01"});
   assert.equal(expired.stats.error, "privacy_ineligible");
@@ -180,6 +204,7 @@ try {
   assert.equal((await replay([done()], {...review, context: 1024})).stats.error, "context_overflow");
   const interrupted = await replay([new Response("{}", {status: 503}), done()], {
     ...review, db: "cancel.db", report: "cancelled.txt",
+    afterSend: () => setTimeout(() => process.emit("SIGTERM"), 50),
   });
   assert.equal(interrupted.stats.error, "cancelled");
   assert.equal(interrupted.stats.requests, 1);
