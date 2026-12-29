@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-from legion.domain.errors import ConfigError
+from legion.domain.errors import ConfigError, InvalidInputError
 from legion.domain.models import AssuranceTier, ModelResolution, Provider, QuotaProvider, TaskKind
 
 CATALOG_REVISION = "roles.toml@2026-12-16"
@@ -63,6 +63,7 @@ _DEFAULT_EXEC_ALLOWED_BINARIES: dict[Provider, tuple[str, ...]] = {
     Provider.OPENAI: ("codex",),
     Provider.GOOGLE: ("agy",),
     Provider.LOCAL: (),
+    Provider.ANTHROPIC: ("claude",),
 }
 
 
@@ -71,6 +72,8 @@ def _default_model_resolution(
     kind: TaskKind,
     assurance_tier: AssuranceTier,
 ) -> ModelResolution:
+    if provider is Provider.ANTHROPIC:
+        raise InvalidInputError("Routing does not select anthropic; run it with `legion worker run`")
     if provider is Provider.LOCAL:
         return ModelResolution(
             role="local_bounded",

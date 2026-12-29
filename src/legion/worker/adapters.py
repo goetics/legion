@@ -1,5 +1,6 @@
 """Build provider commands without launching a worker."""
 
+import json
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -8,8 +9,20 @@ from typing import Literal
 
 from legion.domain.errors import InvalidInputError
 
-WorkerProvider = Literal["prime", "codex", "agy"]
+WorkerProvider = Literal["prime", "codex", "agy", "claude"]
 WorkerMode = Literal["implement", "review"]
+
+# Claude Code has no sandbox flag. This setting confines Bash and refuses to start without the sandbox.
+_CLAUDE_SANDBOX_SETTINGS = json.dumps(
+    {
+        "sandbox": {
+            "enabled": True,
+            "failIfUnavailable": True,
+            "autoAllowBashIfSandboxed": True,
+            "allowUnsandboxedCommands": False,
+        }
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -108,6 +121,32 @@ def build_worker_command(
             argv.extend(["--print-timeout", f"{max(1, math.ceil(timeout_sec))}s"])
         argv.append(f"--print={prompt}")
         env["LEGION_AGY_WORKER"] = "1"
+    elif provider == "claude":
+        # Omitting the Agent tool prevents delegation. Reviews get no tool that can write or run commands.
+        tools = "Bash,Read,Edit,Write,Glob,Grep" if mode == "implement" else "Read,Glob,Grep"
+        argv = [
+            "claude",
+            "--print",
+            "--output-format",
+            "json",
+            "--no-session-persistence",
+            "--safe-mode",
+            "--tools",
+            tools,
+            "--permission-mode",
+            "acceptEdits" if mode == "implement" else "dontAsk",
+            "--permission-prompts",
+            "none",
+            "--max-turns",
+            str(max_turns),
+        ]
+        if mode == "implement":
+            argv.extend(["--settings", _CLAUDE_SANDBOX_SETTINGS])
+        if model:
+            argv.extend(["--model", model])
+        if effort:
+            argv.extend(["--effort", effort])
+        stdin_text = prompt
     else:
         raise InvalidInputError(f"Unsupported worker provider: {provider}")
     return WorkerCommandSpec(provider, mode, tuple(argv), env, stdin_text, report_path)
