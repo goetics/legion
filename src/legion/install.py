@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import shutil
 import sys
@@ -12,6 +11,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+import tomlkit
 
 from legion.config import (
     DEFAULT_ADAPTER_BINARIES,
@@ -38,47 +39,9 @@ _ADAPTER_PROVIDER_MAP: dict[str, str] = {
 }
 
 
-def _toml_key(key: str) -> str:
-    if key and all(c.isalnum() or c in {"_", "-"} for c in key):
-        return key
-    return json.dumps(key)
-
-
-def _toml_value(val: Any) -> str:
-    if isinstance(val, bool):
-        return "true" if val else "false"
-    if isinstance(val, (int, float)):
-        return str(val)
-    if isinstance(val, str):
-        return json.dumps(val)
-    if isinstance(val, (list, tuple)):
-        return "[" + ", ".join(_toml_value(x) for x in val) + "]"
-    raise TypeError(f"Unsupported TOML scalar value: {type(val).__name__}")
-
-
-def _dump_toml_table(table: dict[str, Any], prefix: tuple[str, ...] = ()) -> list[str]:
-    lines: list[str] = []
-    scalars = [(k, v) for k, v in table.items() if not isinstance(v, dict)]
-    subtables = [(k, v) for k, v in table.items() if isinstance(v, dict)]
-
-    if prefix and (scalars or not subtables):
-        lines.append("[" + ".".join(_toml_key(p) for p in prefix) + "]")
-    for k, v in scalars:
-        lines.append(f"{_toml_key(k)} = {_toml_value(v)}")
-    if prefix and scalars:
-        lines.append("")
-    for k, sub in subtables:
-        lines.extend(_dump_toml_table(sub, (*prefix, k)))
-    return lines
-
-
 def _write_validated_toml_atomically(target: Path, data: dict[str, Any]) -> None:
     """Serialize, round-trip validate with load_config, and atomically replace target."""
-    rendered = (
-        "# Legion configuration (managed by `legion install`; safe to edit directly).\n\n"
-        + "\n".join(_dump_toml_table(data)).rstrip()
-        + "\n"
-    )
+    rendered = tomlkit.dumps(data)
     # Validate syntax & semantics before replacing the user's file.
     tomllib.loads(rendered)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -211,7 +174,7 @@ def run_install(
     notes: list[str] = []
 
     if existed and existing_cfg is not None:
-        raw_doc: dict[str, Any] = tomllib.loads(target.read_text(encoding="utf-8"))
+        raw_doc: dict[str, Any] = tomlkit.parse(target.read_text(encoding="utf-8"))
         approvals_tbl = raw_doc.setdefault("approvals", {"providers": [], "models": [], "deployments": []})
         approved_providers = list(approvals_tbl.get("providers", []))
         approved_models = list(approvals_tbl.get("models", []))
@@ -318,7 +281,7 @@ def set_adapter_enabled(
         raise ValueError(f"Unsupported adapter {adapter_name!r}; expected one of {SUPPORTED_ADAPTERS}")
     target = default_config_path(config_path)
     if target.is_file():
-        raw_doc: dict[str, Any] = tomllib.loads(target.read_text(encoding="utf-8"))
+        raw_doc: dict[str, Any] = tomlkit.parse(target.read_text(encoding="utf-8"))
     else:
         raw_doc = _fresh_config_skeleton()
     adapters_tbl = raw_doc.setdefault("adapters", {})

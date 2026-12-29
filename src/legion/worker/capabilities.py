@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +15,7 @@ from legion.worker.adapters import WorkerMode, WorkerProvider
 @dataclass(frozen=True)
 class ModelCapabilities:
     supported_efforts: tuple[str, ...]
+    default_max_turns: int | None = None
     supports_implement_shell: bool = True
     prompt_guards: tuple[str, ...] = ()
 
@@ -83,11 +85,13 @@ def load_active_shims(shims_dir: Path | None) -> tuple[ShimOverlay, ...]:
         return ()
     overlays: list[ShimOverlay] = []
     for path in sorted(shims_dir.glob("*.toml")):
+        if not re.fullmatch(r"[0-9a-f]{16}", path.stem) or path.is_symlink():
+            continue
         try:
             raw: dict[str, Any] = tomllib.loads(path.read_text(encoding="utf-8"))
         except (OSError, tomllib.TOMLDecodeError):
             continue
-        if raw.get("schema_version") != 1:
+        if raw.get("schema_version") != 1 or raw.get("signature") != path.stem:
             continue
         if not set(raw).issubset(_ALLOWED_SHIM_KEYS):
             continue
@@ -114,11 +118,13 @@ def load_active_shims(shims_dir: Path | None) -> tuple[ShimOverlay, ...]:
             if isinstance(turns_raw, int) and not isinstance(turns_raw, bool) and turns_raw > 0
             else None
         )
+        model = raw.get("model")
+        identity = resolve_canonical_model(model) if isinstance(model, str) else None
         overlays.append(
             ShimOverlay(
                 shim_id=str(raw.get("signature", path.stem)),
                 provider=provider,
-                model=raw.get("model") if isinstance(raw.get("model"), str) else None,
+                model=identity.model if identity else model,
                 mode=raw.get("mode") if isinstance(raw.get("mode"), str) else None,
                 supported_efforts=efforts,
                 supports_implement_shell=supports_shell,
@@ -154,6 +160,7 @@ def get_capabilities(
             supports_shell = cap.supports_implement_shell
             guards.extend(cap.prompt_guards)
 
+    turns = None
     for shim in shims:
         if shim.provider != provider:
             continue
@@ -166,9 +173,11 @@ def get_capabilities(
         if shim.supports_implement_shell is False:
             supports_shell = False
         guards.extend(shim.prompt_guards)
+        turns = shim.default_max_turns or turns
 
     return ModelCapabilities(
         supported_efforts=efforts,
+        default_max_turns=turns,
         supports_implement_shell=supports_shell,
         prompt_guards=tuple(dict.fromkeys(guards)),
     )

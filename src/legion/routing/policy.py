@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 from legion.config import AdapterConfig, LegionConfig, OperatingProfile
 from legion.domain.models import AssuranceTier, Sensitivity, TaskKind
@@ -105,7 +105,7 @@ def check_adapter_and_model_policy(
     *,
     config: LegionConfig,
     profile: OperatingProfile,
-    adapter_name: WorkerProvider,
+    adapter_name: WorkerProvider | Literal["local"],
     mode: WorkerMode,
     raw_model: str | None,
     sensitivity: Sensitivity,
@@ -116,13 +116,16 @@ def check_adapter_and_model_policy(
     author_provider: str | None = None,
     deployment: DeploymentSpec | None = None,
     shims: tuple[ShimOverlay, ...] = (),
-    egress_authorized: bool = False,
 ) -> CandidateExplain:
     """Single policy enforcement point shared by route, explain, and direct worker run."""
     reasons: list[str] = []
     concessions_used: list[str] = []
 
-    adapter_cfg: AdapterConfig = config.get_adapter(adapter_name)
+    adapter_cfg = (
+        config.adapters.get("local", AdapterConfig(name="local"))
+        if adapter_name == "local"
+        else config.get_adapter(adapter_name)
+    )
     provider_name = (
         normalize_provider_name(deployment.provider)
         if deployment is not None
@@ -145,11 +148,19 @@ def check_adapter_and_model_policy(
     if raw_model is None or identity is None:
         reasons.append("MODEL_UNRESOLVED")
 
+    if identity:
+        pin_key = f"{identity.family}.{identity.variant}" if identity.variant else identity.family
+        pinned = adapter_cfg.version_pins.get(pin_key)
+        if pinned and identity.version != pinned:
+            reasons.append("MODEL_VERSION_PIN")
+    if adapter_name == "prime" and canonical_id != "intellect-4":
+        reasons.append("PRIME_MODEL_MISMATCH")
+
     # 4. Mandatory prohibitions (non-overridable; normalize aliases too).
     norm_prohibitions: set[str] = set()
     for p in config.mandatory_prohibitions:
         res_p = resolve_canonical_model(p)
-        norm_prohibitions.add(res_p.model if res_p is not None else p)
+        norm_prohibitions.add(res_p.model if res_p is not None else normalize_provider_name(p))
     if canonical_id in norm_prohibitions or provider_name in norm_prohibitions:
         reasons.append("MANDATORY_PROHIBITION")
 
@@ -189,14 +200,18 @@ def check_adapter_and_model_policy(
         reasons.append("MODEL_UNENTITLED")
 
     # 8. Sensitivity / egress gate (profiles can NEVER override sensitivity).
-    if sensitivity is Sensitivity.LOCAL_ONLY and provider_name != "local" and not egress_authorized:
+    if sensitivity is Sensitivity.LOCAL_ONLY and provider_name != "local":
         reasons.append("SENSITIVITY_LOCAL_ONLY")
-    elif sensitivity is Sensitivity.IN_HOUSE and provider_name == "prime-intellect" and not egress_authorized:
+    elif sensitivity is Sensitivity.IN_HOUSE and provider_name == "prime-intellect":
         reasons.append("SENSITIVITY_PRIME_FORBIDDEN")
 
     # 9. Shell capability check.
-    caps = get_capabilities(adapter_name, canonical_id, mode, shims=shims)
-    if requires_shell and mode == "implement" and not caps.supports_implement_shell:
+    if (
+        adapter_name != "local"
+        and requires_shell
+        and mode == "implement"
+        and not get_capabilities(adapter_name, canonical_id, mode, shims=shims).supports_implement_shell
+    ):
         reasons.append("HEADLESS_SHELL_UNSUPPORTED")
 
     # 10. Composable provenance-aware review independence.
@@ -235,7 +250,7 @@ def select_model_in_family(
     *,
     config: LegionConfig,
     profile: OperatingProfile,
-    adapter_name: WorkerProvider,
+    adapter_name: WorkerProvider | Literal["local"],
     family: str,
     target_variant: str | None,
     variant_floor: str | None,

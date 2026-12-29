@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from legion.cli.main import main
-from legion.config import LegionConfig
+from legion.config import ApprovalsConfig, LegionConfig
 from legion.domain.errors import EXIT_INVALID_INPUT, EXIT_NO_ELIGIBLE_PROVIDER, EXIT_OK, InvalidInputError
 from legion.domain.models import (
     AssuranceTier,
@@ -26,6 +26,19 @@ from legion.domain.models import (
 from legion.routing.constraints import InflightLoad, evaluate_hard_constraints
 from legion.routing.scoring import compute_pace_ratio, evaluate_and_select
 from legion.service import LegionService
+
+_ROUTING_APPROVALS = ApprovalsConfig(
+    providers=("google", "openai", "prime-intellect", "local"),
+    models=(
+        "gemini-4-helium",
+        "gemini-4-carbon",
+        "gpt-6.2-sol",
+        "gpt-6.3-astra",
+        "intellect-4",
+        "qwen4-35b-a3b",
+    ),
+    explicit=True,
+)
 
 
 class _FakeClock:
@@ -247,7 +260,9 @@ def test_local_only_and_prime_first_fast_paths(tmp_path: Path) -> None:
     g_poller = _StaticPoller(QuotaProvider.GOOGLE, used_wk_bps=2000, used_5h_bps=1000)
     o_poller = _StaticPoller(QuotaProvider.OPENAI, used_wk_bps=2000)
     svc = LegionService(
-        config=LegionConfig(),
+        config=LegionConfig(
+            approvals=_ROUTING_APPROVALS,
+        ),
         state_dir=tmp_path,
         clock=clock,
         agy_poller=g_poller,
@@ -293,6 +308,7 @@ def test_local_only_and_prime_first_fast_paths(tmp_path: Path) -> None:
             kind=TaskKind.IMPLEMENTATION,
             sensitivity=Sensitivity.NONSENSITIVE,
             allow_prime=False,
+            requires_shell=False,
         )
     )
     assert cloud_dec.selected is not None
@@ -308,7 +324,11 @@ def test_lease_idempotency_renew_cancel_expiry_and_pre_completion_poll_race(tmp_
     g_poller = _StaticPoller(QuotaProvider.GOOGLE, used_wk_bps=8200, used_5h_bps=1000)
     o_poller = _StaticPoller(QuotaProvider.OPENAI, used_wk_bps=9900)
     svc = LegionService(
-        config=LegionConfig(accounting_lag_sec=5, cache_ttl_sec=60),
+        config=LegionConfig(
+            approvals=_ROUTING_APPROVALS,
+            accounting_lag_sec=5,
+            cache_ttl_sec=60,
+        ),
         state_dir=tmp_path,
         clock=clock,
         agy_poller=g_poller,
@@ -321,6 +341,7 @@ def test_lease_idempotency_renew_cancel_expiry_and_pre_completion_poll_race(tmp_
         attempt_id="a1",
         kind=TaskKind.IMPLEMENTATION,
         sensitivity=Sensitivity.IN_HOUSE,
+        requires_shell=False,
         est_wk_bps=200,
         est_5h_bps=200,
         lease_ttl_sec=600,
@@ -345,6 +366,7 @@ def test_lease_idempotency_renew_cancel_expiry_and_pre_completion_poll_race(tmp_
                 attempt_id="a1",
                 kind=TaskKind.IMPLEMENTATION,
                 sensitivity=Sensitivity.IN_HOUSE,
+                requires_shell=False,
                 est_wk_bps=500,
                 est_5h_bps=200,
             )
@@ -358,6 +380,7 @@ def test_lease_idempotency_renew_cancel_expiry_and_pre_completion_poll_race(tmp_
             attempt_id="a1",
             kind=TaskKind.IMPLEMENTATION,
             sensitivity=Sensitivity.IN_HOUSE,
+            requires_shell=False,
             est_wk_bps=200,
             est_5h_bps=200,
         )
@@ -405,6 +428,7 @@ def test_lease_idempotency_renew_cancel_expiry_and_pre_completion_poll_race(tmp_
             attempt_id="a1",
             kind=TaskKind.IMPLEMENTATION,
             sensitivity=Sensitivity.IN_HOUSE,
+            requires_shell=False,
             est_wk_bps=200,
             est_5h_bps=200,
             lease_ttl_sec=60,
@@ -422,6 +446,7 @@ def test_lease_idempotency_renew_cancel_expiry_and_pre_completion_poll_race(tmp_
             attempt_id="a1",
             kind=TaskKind.IMPLEMENTATION,
             sensitivity=Sensitivity.IN_HOUSE,
+            requires_shell=False,
             est_wk_bps=200,
             est_5h_bps=200,
             lease_ttl_sec=30,
@@ -436,6 +461,7 @@ def test_lease_idempotency_renew_cancel_expiry_and_pre_completion_poll_race(tmp_
             attempt_id="a1",
             kind=TaskKind.IMPLEMENTATION,
             sensitivity=Sensitivity.IN_HOUSE,
+            requires_shell=False,
             est_wk_bps=200,
             est_5h_bps=200,
         )
@@ -479,6 +505,10 @@ sys.stdin.read()
     )
     cfg = tmp_path / "config.toml"
     cfg.write_text(
+        """[approvals]
+providers=["google","openai","prime-intellect","local"]
+models=["gemini-4-helium","gemini-4-carbon","gpt-6.2-sol","gpt-6.3-astra","intellect-4","qwen4-35b-a3b"]
+"""
         f"[quota]\ncache_ttl_sec = 300\nagy_cmd = [{sys.executable!r}, {str(fake_agy)!r}]\n"
         f"codex_cmd = [{sys.executable!r}, {str(fake_codex)!r}]\n",
         encoding="utf-8",
@@ -503,6 +533,7 @@ sys.stdin.read()
                 "route",
                 "--campaign-id",
                 "race-camp",
+                "--no-shell-required",
                 "--task-id",
                 f"race-task-{idx}",
                 "--attempt-id",

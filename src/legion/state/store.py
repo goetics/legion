@@ -50,6 +50,10 @@ def compute_request_fingerprint(
             "kind": request.kind.value,
             "sensitivity": request.sensitivity.value,
             "assurance_tier": request.assurance_tier.value,
+            "profile": request.profile,
+            "profile_fingerprint": request.profile_fingerprint,
+            "author_model": request.author_model,
+            "requires_shell": request.requires_shell,
             "author_provider": request.author_provider.value if request.author_provider else None,
             "est_tokens": est_tokens,
             "req_5h_bps": req_5h_bps,
@@ -117,6 +121,8 @@ CREATE TABLE IF NOT EXISTS dispatches (
     exit_code INTEGER,
     duration_sec REAL,
     cmd_basename TEXT,
+    sensitivity TEXT, assurance_tier TEXT, profile TEXT, profile_fingerprint TEXT,
+    author_model TEXT, author_provider TEXT, requires_shell INTEGER,
     request_fingerprint TEXT NOT NULL DEFAULT '',
     input_tokens INTEGER,
     cached_input_tokens INTEGER,
@@ -225,6 +231,51 @@ def _row_to_snapshot(
     )
 
 
+def _insert_dispatch(
+    conn: sqlite3.Connection,
+    dispatch_id: str,
+    lease_id: str | None,
+    request: RouteRequest,
+    resolution: ModelResolution,
+    now_str: str,
+    fingerprint: str,
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO dispatches (
+            dispatch_id, lease_id, campaign_id, task_id, attempt_id,
+            kind, provider, model, harness_alias, role, effort,
+            state, created_at_utc, request_fingerprint,
+            sensitivity, assurance_tier, profile, profile_fingerprint,
+            author_model, author_provider, requires_shell
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            dispatch_id,
+            lease_id,
+            request.campaign_id,
+            request.task_id,
+            request.attempt_id,
+            request.kind.value,
+            resolution.provider.value,
+            resolution.model,
+            resolution.harness_alias,
+            resolution.role,
+            resolution.effort,
+            DispatchState.PENDING.value,
+            now_str,
+            fingerprint,
+            request.sensitivity.value,
+            request.assurance_tier.value,
+            request.profile,
+            request.profile_fingerprint,
+            request.author_model,
+            request.author_provider.value if request.author_provider else None,
+            request.requires_shell,
+        ),
+    )
+
+
 class CoordStore:
     def __init__(self, db_path: Path) -> None:
         self._db_path = db_path
@@ -232,11 +283,19 @@ class CoordStore:
             self._db_path.parent.mkdir(parents=True, exist_ok=True)
             with self._connect() as conn:
                 conn.executescript(_SCHEMA_SQL)
+            with self._write_tx() as conn:
                 cols = {r["name"] for r in conn.execute("PRAGMA table_info(leases)").fetchall()}
                 if "request_fingerprint" not in cols:
                     conn.execute("ALTER TABLE leases ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT ''")
                 disp_cols = {r["name"] for r in conn.execute("PRAGMA table_info(dispatches)").fetchall()}
                 for col_name, col_type in (
+                    ("sensitivity", "TEXT"),
+                    ("assurance_tier", "TEXT"),
+                    ("profile", "TEXT"),
+                    ("profile_fingerprint", "TEXT"),
+                    ("author_model", "TEXT"),
+                    ("author_provider", "TEXT"),
+                    ("requires_shell", "INTEGER"),
                     ("input_tokens", "INTEGER"),
                     ("cached_input_tokens", "INTEGER"),
                     ("output_tokens", "INTEGER"),
@@ -266,12 +325,12 @@ class CoordStore:
                 conn.close()
 
     @contextmanager
-    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+    def _write_tx(self, *, dry_run: bool = False) -> Iterator[sqlite3.Connection]:
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 yield conn
-                conn.execute("COMMIT")
+                conn.execute("ROLLBACK" if dry_run else "COMMIT")
             except BaseException:
                 conn.execute("ROLLBACK")
                 raise
@@ -588,6 +647,8 @@ class CoordStore:
         req_5h_bps: int,
         req_wk_bps: int,
         clock: Clock,
+        resolutions: dict[QuotaProvider, ModelResolution],
+        excluded: dict[QuotaProvider, tuple[str, ...]],
         config: LegionConfig,
     ) -> tuple[
         QuotaProvider | None,
@@ -603,7 +664,7 @@ class CoordStore:
             req_5h_bps=req_5h_bps,
             req_wk_bps=req_wk_bps,
         )
-        with self._write_tx() as conn:
+        with self._write_tx(dry_run=request.dry_run) as conn:
             now_utc = clock.now_utc()
             self._expire_overdue_leases_tx(conn, now_utc)
 
@@ -622,10 +683,16 @@ class CoordStore:
                     and stored_fp == fingerprint
                 ):
                     disp_row = conn.execute(
-                        "SELECT dispatch_id FROM dispatches WHERE lease_id = ?",
+                        "SELECT dispatch_id,model FROM dispatches WHERE lease_id = ?",
                         (lease.lease_id,),
                     ).fetchone()
-                    disp_id = str(disp_row["dispatch_id"]) if disp_row is not None else None
+                    if (
+                        lease.provider in excluded
+                        or disp_row is None
+                        or disp_row["model"] != resolutions[lease.provider].model
+                    ):
+                        raise InvalidInputError("Existing lease no longer matches routing policy")
+                    disp_id = str(disp_row["dispatch_id"])
                     return lease.provider, lease, disp_id, True, {}
                 raise InvalidInputError(
                     f"Conflicting or terminal lease replay for "
@@ -677,6 +744,7 @@ class CoordStore:
                 )
 
             winner, evaluations = evaluate_and_select(
+                excluded=excluded,
                 request=request,
                 snapshots=snapshots,
                 inflight_by_provider=inflight_by_provider,
@@ -694,7 +762,7 @@ class CoordStore:
             dispatch_id = f"disp_{uuid.uuid4().hex[:16]}"
             expires_at = now_utc + timedelta(seconds=request.lease_ttl_sec)
             now_str = format_utc(now_utc)
-            resolution = config.resolve_model(Provider(winner.value), request.kind, request.assurance_tier)
+            resolution = resolutions[winner]
             conn.execute(
                 """
                 INSERT INTO leases (
@@ -717,31 +785,7 @@ class CoordStore:
                     fingerprint,
                 ),
             )
-            conn.execute(
-                """
-                INSERT INTO dispatches (
-                    dispatch_id, lease_id, campaign_id, task_id, attempt_id,
-                    kind, provider, model, harness_alias, role, effort,
-                    state, created_at_utc, request_fingerprint
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    dispatch_id,
-                    lease_id,
-                    request.campaign_id,
-                    request.task_id,
-                    request.attempt_id,
-                    request.kind.value,
-                    resolution.provider.value,
-                    resolution.model,
-                    resolution.harness_alias,
-                    resolution.role,
-                    resolution.effort,
-                    DispatchState.PENDING.value,
-                    now_str,
-                    fingerprint,
-                ),
-            )
+            _insert_dispatch(conn, dispatch_id, lease_id, request, resolution, now_str, fingerprint)
             created_lease = LeaseRecord(
                 lease_id=lease_id,
                 campaign_id=request.campaign_id,
@@ -823,6 +867,13 @@ class CoordStore:
 
     def _row_to_dispatch(self, row: sqlite3.Row) -> DispatchRecord:
         return DispatchRecord(
+            sensitivity=row["sensitivity"],
+            assurance_tier=row["assurance_tier"],
+            profile=row["profile"],
+            profile_fingerprint=row["profile_fingerprint"],
+            author_model=row["author_model"],
+            author_provider=row["author_provider"],
+            requires_shell=bool(row["requires_shell"]) if row["requires_shell"] is not None else None,
             dispatch_id=str(row["dispatch_id"]),
             lease_id=str(row["lease_id"]) if row["lease_id"] is not None else None,
             campaign_id=str(row["campaign_id"]),
@@ -891,30 +942,7 @@ class CoordStore:
 
             dispatch_id = f"disp_{uuid.uuid4().hex[:16]}"
             now_str = format_utc(clock.now_utc())
-            conn.execute(
-                """
-                INSERT INTO dispatches (
-                    dispatch_id, lease_id, campaign_id, task_id, attempt_id,
-                    kind, provider, model, harness_alias, role, effort,
-                    state, created_at_utc, request_fingerprint
-                ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    dispatch_id,
-                    request.campaign_id,
-                    request.task_id,
-                    request.attempt_id,
-                    request.kind.value,
-                    resolution.provider.value,
-                    resolution.model,
-                    resolution.harness_alias,
-                    resolution.role,
-                    resolution.effort,
-                    DispatchState.PENDING.value,
-                    now_str,
-                    fingerprint,
-                ),
-            )
+            _insert_dispatch(conn, dispatch_id, None, request, resolution, now_str, fingerprint)
             return dispatch_id, False
 
     def _select_dispatch_row(
@@ -1073,7 +1101,7 @@ class CoordStore:
         fingerprint = compute_request_fingerprint(request, est_tokens=0, req_5h_bps=0, req_wk_bps=0)
         cutoff = format_utc(now_utc - timedelta(seconds=max(60, stale_dispatch_sec)))
 
-        with self._write_tx() as conn:
+        with self._write_tx(dry_run=request.dry_run) as conn:
             # 1. Replay check FIRST so saturated capacity never breaks idempotent replay.
             existing = conn.execute(
                 """
@@ -1138,30 +1166,7 @@ class CoordStore:
                 return None, False, None
 
             dispatch_id = f"disp_{uuid.uuid4().hex[:16]}"
-            conn.execute(
-                """
-                INSERT INTO dispatches (
-                    dispatch_id, lease_id, campaign_id, task_id, attempt_id,
-                    kind, provider, model, harness_alias, role, effort,
-                    state, created_at_utc, request_fingerprint
-                ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    dispatch_id,
-                    request.campaign_id,
-                    request.task_id,
-                    request.attempt_id,
-                    request.kind.value,
-                    resolution.provider.value,
-                    resolution.model,
-                    resolution.harness_alias,
-                    resolution.role,
-                    resolution.effort,
-                    DispatchState.PENDING.value,
-                    format_utc(now_utc),
-                    fingerprint,
-                ),
-            )
+            _insert_dispatch(conn, dispatch_id, None, request, resolution, format_utc(now_utc), fingerprint)
             return dispatch_id, False, None
 
     def record_provider_cooldown(

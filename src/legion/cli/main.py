@@ -11,7 +11,6 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, NoReturn
 
-from legion.authorization import authorize_exceptional_egress, reclassify_sensitivity
 from legion.config import default_config_path, load_config, resolve_shims_dir, resolve_state_dir
 from legion.decisions.calibrate import (
     calibrate_traces,
@@ -55,6 +54,7 @@ from legion.service import ExecResult, LegionService, QuotaResult, RecordResult
 from legion.shims import apply_proposed_shim, export_failure_report_markdown, summarize_failures
 from legion.telemetry.reporter import ReportResult
 from legion.worker import run_worker
+from legion.worker.capabilities import load_active_shims
 from legion.worktree import check_worktree, clean_worktree, create_worktree_job, extract_patch
 
 
@@ -169,6 +169,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_record.add_argument("--final-model", default=None, help="Final accepted model (nullable)")
 
     p_route = sub.add_parser("route", parents=[sub_common], help="Select optimal provider and acquire lease")
+    p_route.add_argument("--no-shell-required", action="store_true")
     p_route.add_argument("--campaign-id", required=True, help="Campaign identifier")
     p_route.add_argument("--task-id", required=True, help="Task identifier")
     p_route.add_argument("--attempt-id", required=True, help="Attempt identifier (idempotency key)")
@@ -210,7 +211,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--explain",
         action="store_true",
         default=False,
-        help="Side-effect-free routing policy explanation (no quota poll or lease acquisition)",
+        help="Explain live selection, including quota, without acquiring a lease or dispatch",
     )
     p_route.add_argument(
         "--author-model", default=None, help="Author canonical model ID for review provenance"
@@ -249,30 +250,6 @@ def _build_parser() -> argparse.ArgumentParser:
     cfg_sub.add_parser("path", parents=[sub_common], help="Print active config.toml path")
 
     sub.add_parser("sessions", parents=[sub_common], help="Show active leases, dispatches, and cooldowns")
-
-    p_sens = sub.add_parser(
-        "sensitivity", parents=[sub_common], help="Human-confirmed sensitivity operations"
-    )
-    sens_sub = p_sens.add_subparsers(dest="sensitivity_action", required=True)
-    p_reclass = sens_sub.add_parser(
-        "reclassify", parents=[sub_common], help="Reclassify campaign sensitivity"
-    )
-    p_reclass.add_argument("--campaign", required=True)
-    p_reclass.add_argument("--from", dest="from_tier", choices=[s.value for s in Sensitivity], required=True)
-    p_reclass.add_argument("--to", dest="to_tier", choices=[s.value for s in Sensitivity], required=True)
-    p_reclass.add_argument("--reason", required=True)
-    p_reclass.add_argument("--scope", type=Path, action="append", default=[])
-
-    p_auth = sub.add_parser("authorize", parents=[sub_common], help="Scoped human authorization ceremonies")
-    auth_sub = p_auth.add_subparsers(dest="authorize_action", required=True)
-    p_egress = auth_sub.add_parser("egress", parents=[sub_common], help="Authorize scoped exceptional egress")
-    p_egress.add_argument("--task", required=True)
-    p_egress.add_argument("--deployment", required=True)
-    p_egress.add_argument("--provider", required=True)
-    p_egress.add_argument("--sensitivity", choices=[s.value for s in Sensitivity], required=True)
-    p_egress.add_argument("--scope", type=Path, action="append", required=True)
-    p_egress.add_argument("--reason", required=True)
-    p_egress.add_argument("--ttl-sec", type=int, default=1800)
 
     p_fail = sub.add_parser(
         "failures", parents=[sub_common], help="Inspect classified worker failure telemetry"
@@ -427,9 +404,11 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--owned", action="append", default=[])
     run.add_argument("--locked-test", action="append", default=[])
     run.add_argument("--model")
+    run.add_argument("--author-model")
+    run.add_argument("--no-shell-required", action="store_true")
     run.add_argument("--effort")
     run.add_argument("--gate")
-    run.add_argument("--max-turns", type=int, default=15)
+    run.add_argument("--max-turns", type=int)
     run.add_argument("--timeout-sec", type=float)
     run.add_argument("--task-file", type=Path)
     run.add_argument("--strict-ignored", action="store_true")
@@ -507,17 +486,29 @@ def _render_route_text(decision: RouteDecision) -> None:
 
 
 def _run_route(service: LegionService, args: argparse.Namespace, default_ttl: int) -> int:
+    author = None if args.author_provider == "none" else Provider(args.author_provider)
+    req = RouteRequest(
+        campaign_id=args.campaign_id,
+        task_id=args.task_id,
+        attempt_id=args.attempt_id,
+        kind=TaskKind(args.kind),
+        sensitivity=Sensitivity(args.sensitivity),
+        assurance_tier=AssuranceTier(args.assurance_tier),
+        author_provider=author,
+        est_tokens=args.est_tokens,
+        est_5h_bps=args.est_5h_bps,
+        est_wk_bps=args.est_wk_bps,
+        allow_prime=not bool(args.exclude_prime),
+        requires_shell=False if args.no_shell_required else None,
+        lease_ttl_sec=args.lease_ttl if args.lease_ttl is not None else default_ttl,
+        refresh=bool(args.refresh),
+        dry_run=bool(args.dry_run),
+        profile=args.profile,
+        author_model=args.author_model,
+        author_dispatch_id=args.author_dispatch_id,
+    )
     if getattr(args, "explain", False):
-        author_prov = None if args.author_provider == "none" else args.author_provider
-        trace = service.explain_route(
-            kind=TaskKind(args.kind),
-            sensitivity=Sensitivity(args.sensitivity),
-            assurance_tier=AssuranceTier(args.assurance_tier),
-            profile_name=args.profile,
-            author_model_raw=args.author_model,
-            author_dispatch_id=args.author_dispatch_id,
-            author_provider=author_prov,
-        )
+        trace = service.explain_route(request=req)
         if args.as_json:
             _print_json(trace.to_dict())
         else:
@@ -534,26 +525,6 @@ def _run_route(service: LegionService, args: argparse.Namespace, default_ttl: in
                 print(f"  - {c.adapter:<7} {c.model:<24} {status}")
         return EXIT_OK if trace.selected_model is not None else EXIT_NO_ELIGIBLE_PROVIDER
 
-    author = None if args.author_provider == "none" else Provider(args.author_provider)
-    req = RouteRequest(
-        campaign_id=args.campaign_id,
-        task_id=args.task_id,
-        attempt_id=args.attempt_id,
-        kind=TaskKind(args.kind),
-        sensitivity=Sensitivity(args.sensitivity),
-        assurance_tier=AssuranceTier(args.assurance_tier),
-        author_provider=author,
-        est_tokens=args.est_tokens,
-        est_5h_bps=args.est_5h_bps,
-        est_wk_bps=args.est_wk_bps,
-        allow_prime=not bool(args.exclude_prime),
-        lease_ttl_sec=args.lease_ttl if args.lease_ttl is not None else default_ttl,
-        refresh=bool(args.refresh),
-        dry_run=bool(args.dry_run),
-        profile=args.profile,
-        author_model=args.author_model,
-        author_dispatch_id=args.author_dispatch_id,
-    )
     decision = service.route(req)
     if args.as_json:
         _print_json(decision.to_dict())
@@ -955,7 +926,9 @@ def _run_worker(args: argparse.Namespace, clock: SystemClock) -> int:
     state_dir = resolve_state_dir(args.state_dir)
     if args.dispatch_id is not None or args.lease_id is not None:
         config = load_config(args.config)
-        service = LegionService(config=config, state_dir=state_dir, clock=clock)
+        service = LegionService(
+            config=config, state_dir=state_dir, clock=clock, shims_dir=resolve_shims_dir(args.config)
+        )
         result = service.run_worker_dispatch(
             repo_root=args.repo,
             provider=args.provider,
@@ -976,25 +949,30 @@ def _run_worker(args: argparse.Namespace, clock: SystemClock) -> int:
         )
     else:
         config = load_config(args.config)
-        if config.approvals.explicit or config.get_adapter(args.provider).configured:
-            from legion.routing.policy import check_adapter_and_model_policy
+        adapter = config.get_adapter(args.provider)
+        args.model = args.model or adapter.default_model
+        shims = load_active_shims(resolve_shims_dir(args.config))
+        from legion.domain.taxonomy import resolve_canonical_model
+        from legion.routing.policy import check_adapter_and_model_policy
 
-            pol = check_adapter_and_model_policy(
-                config=config,
-                profile=config.get_profile(),
-                adapter_name=args.provider,
-                mode=args.mode,
-                raw_model=args.model,
-                sensitivity=Sensitivity.NONSENSITIVE,
-                assurance_tier=AssuranceTier.STANDARD,
-                kind=TaskKind.IMPLEMENTATION if args.mode == "implement" else TaskKind.CODE_REVIEW,
-                requires_shell=(args.mode == "implement"),
-            )
-            if not pol.eligible:
-                raise InvalidInputError(
-                    f"Direct worker run blocked by policy: {','.join(pol.rejection_reasons)}"
-                )
+        pol = check_adapter_and_model_policy(
+            config=config,
+            profile=config.get_profile(),
+            adapter_name=args.provider,
+            mode=args.mode,
+            raw_model=args.model,
+            shims=shims,
+            sensitivity=Sensitivity.NONSENSITIVE,
+            assurance_tier=AssuranceTier.STANDARD,
+            kind=TaskKind.IMPLEMENTATION if args.mode == "implement" else TaskKind.CODE_REVIEW,
+            requires_shell=(args.mode == "implement" and not args.no_shell_required),
+            author_model=resolve_canonical_model(args.author_model),
+        )
+        if not pol.eligible:
+            raise InvalidInputError(f"Direct worker run blocked by policy: {','.join(pol.rejection_reasons)}")
         result = run_worker(
+            adapter=adapter,
+            shims=shims,
             repo_root=args.repo,
             state_dir=state_dir,
             provider=args.provider,
@@ -1201,42 +1179,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 print(json.dumps(data, indent=2))
             return EXIT_OK
-        if args.command == "sensitivity":
-            rec = reclassify_sensitivity(
-                state_dir=state_dir,
-                campaign_id=args.campaign,
-                previous=Sensitivity(args.from_tier),
-                target=Sensitivity(args.to_tier),
-                reason=args.reason,
-                scope_paths=args.scope,
-                clock=clock,
-            )
-            if args.as_json:
-                _print_json(rec.to_dict())
-            else:
-                print(
-                    f"Reclassified {rec.campaign_id}: {rec.previous_sensitivity.value} -> {rec.new_sensitivity.value} ({rec.auth_id})"
-                )
-            return EXIT_OK
-        if args.command == "authorize":
-            egress_rec = authorize_exceptional_egress(
-                state_dir=state_dir,
-                task_id=args.task,
-                deployment_id=args.deployment,
-                destination_provider=args.provider,
-                original_sensitivity=Sensitivity(args.sensitivity),
-                scope_paths=args.scope,
-                reason=args.reason,
-                ttl_sec=args.ttl_sec,
-                clock=clock,
-            )
-            if args.as_json:
-                _print_json(egress_rec.to_dict())
-            else:
-                print(
-                    f"Authorized egress {egress_rec.auth_id} -> {egress_rec.deployment_id} until {format_utc(egress_rec.expires_at_utc)}"
-                )
-            return EXIT_OK
         if args.command == "failures":
             if args.export_sig:
                 md = export_failure_report_markdown(state_dir, args.export_sig)
@@ -1282,7 +1224,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 print(f"Applied shim {args.signature} -> {applied_path}")
             return EXIT_OK
-        service = LegionService(config=config, state_dir=state_dir, clock=clock)
+        service = LegionService(
+            config=config, state_dir=state_dir, clock=clock, shims_dir=resolve_shims_dir(args.config)
+        )
         if args.command == "sessions":
             sess = service.list_sessions()
             if args.as_json:

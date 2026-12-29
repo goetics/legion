@@ -14,7 +14,6 @@ from typing import Any, Literal
 from legion.domain.errors import ConfigError, InvalidInputError
 from legion.domain.models import AssuranceTier, ModelResolution, Provider, QuotaProvider, TaskKind
 from legion.domain.taxonomy import (
-    DEFAULT_MODEL_REGISTRY,
     DeploymentSpec,
     resolve_canonical_model,
 )
@@ -231,10 +230,8 @@ DEFAULT_ADAPTER_BINARIES: dict[str, str] = {
 
 @dataclass(frozen=True)
 class ApprovalsConfig:
-    providers: tuple[str, ...] = ("openai", "google", "prime-intellect", "local")
-    models: tuple[str, ...] = tuple(
-        m.model for m in DEFAULT_MODEL_REGISTRY.values() if m.status.value == "active"
-    )
+    providers: tuple[str, ...] = ()
+    models: tuple[str, ...] = ()
     deployments: tuple[str, ...] = ()
     explicit: bool = False
 
@@ -245,6 +242,7 @@ class AdapterConfig:
     enabled: bool = True
     enabled_modes: tuple[str, ...] = ("implement", "review")
     executable: str | None = None
+    default_model: str | None = None
     entitled_models: tuple[str, ...] | None = None
     version_pins: dict[str, str] = field(default_factory=dict)
     max_concurrent_sessions: int = 2
@@ -658,6 +656,9 @@ def _parse_adapters(raw_sec: Any) -> dict[str, AdapterConfig]:
         exe_raw = entry.get("executable", base.executable)
         if exe_raw is not None and (not isinstance(exe_raw, str) or not exe_raw.strip()):
             raise ConfigError(f"Config adapters.{name}.executable must be a non-empty string")
+        default_model = entry.get("default_model")
+        if default_model is not None and (not isinstance(default_model, str) or not default_model.strip()):
+            raise ConfigError(f"Config adapters.{name}.default_model must be a non-empty string")
         ent_raw = entry.get("entitled_models")
         entitled: tuple[str, ...] | None = None
         if ent_raw is not None:
@@ -676,6 +677,7 @@ def _parse_adapters(raw_sec: Any) -> dict[str, AdapterConfig]:
             name=name,
             enabled=enabled,
             enabled_modes=modes,
+            default_model=default_model.strip() if default_model else None,
             executable=exe_raw.strip() if isinstance(exe_raw, str) else None,
             entitled_models=entitled,
             version_pins=dict(pins_raw),

@@ -141,7 +141,7 @@ def classify_worker_failure(
             exit_code,
         )
 
-    if re.search(r"\b429\b|rate.?limit|too many requests", lower):
+    if re.search(r"(?im)^\s*(?:error:\s*)?HTTP(?:/[0-9.]+)?\s+429\b", stderr_text):
         return FailureDiagnostic(
             provider,
             model,

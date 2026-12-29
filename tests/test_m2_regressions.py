@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from legion.cli.main import main
-from legion.config import LegionConfig
+from legion.config import ApprovalsConfig, LegionConfig
 from legion.domain.errors import (
     EXIT_INVALID_INPUT,
     EXIT_NO_ELIGIBLE_PROVIDER,
@@ -26,6 +26,19 @@ from legion.domain.models import (
     TaskKind,
 )
 from legion.service import LegionService
+
+_ROUTING_APPROVALS = ApprovalsConfig(
+    providers=("google", "openai", "prime-intellect", "local"),
+    models=(
+        "gemini-4-helium",
+        "gemini-4-carbon",
+        "gpt-6.2-sol",
+        "gpt-6.3-astra",
+        "intellect-4",
+        "qwen4-35b-a3b",
+    ),
+    explicit=True,
+)
 
 
 class _StepClock:
@@ -68,7 +81,9 @@ class _FixedPoller:
 def test_conflicting_replay_with_different_author_or_tokens_rejected(tmp_path: Path) -> None:
     clock = _StepClock(datetime(2026, 12, 24, 18, 0, 0, tzinfo=UTC))
     svc = LegionService(
-        config=LegionConfig(),
+        config=LegionConfig(
+            approvals=_ROUTING_APPROVALS,
+        ),
         state_dir=tmp_path,
         clock=clock,
         agy_poller=_FixedPoller(QuotaProvider.GOOGLE, used_wk_bps=8000, used_5h_bps=1000),
@@ -82,6 +97,7 @@ def test_conflicting_replay_with_different_author_or_tokens_rejected(tmp_path: P
             kind=TaskKind.ADVERSARIAL_REVIEW,
             sensitivity=Sensitivity.IN_HOUSE,
             author_provider=Provider.GOOGLE,
+            author_model="gemini-4-carbon",
             est_tokens=50_000,
         )
     )
@@ -98,6 +114,7 @@ def test_conflicting_replay_with_different_author_or_tokens_rejected(tmp_path: P
                 kind=TaskKind.ADVERSARIAL_REVIEW,
                 sensitivity=Sensitivity.IN_HOUSE,
                 author_provider=Provider.OPENAI,
+                author_model="gpt-6.2-sol",
                 est_tokens=50_000,
             )
         )
@@ -112,6 +129,7 @@ def test_conflicting_replay_with_different_author_or_tokens_rejected(tmp_path: P
                 kind=TaskKind.ADVERSARIAL_REVIEW,
                 sensitivity=Sensitivity.IN_HOUSE,
                 author_provider=Provider.GOOGLE,
+                author_model="gemini-4-carbon",
                 est_tokens=350_001,
             )
         )
@@ -147,7 +165,10 @@ def test_local_only_blocks_self_review(tmp_path: Path, capsys: pytest.CaptureFix
 def test_pending_poll_release_survives_ttl_and_does_not_incur_concurrency_penalty(tmp_path: Path) -> None:
     clock = _StepClock(datetime(2026, 12, 24, 18, 0, 0, tzinfo=UTC))
     svc = LegionService(
-        config=LegionConfig(accounting_lag_sec=5),
+        config=LegionConfig(
+            approvals=_ROUTING_APPROVALS,
+            accounting_lag_sec=5,
+        ),
         state_dir=tmp_path,
         clock=clock,
         agy_poller=_FixedPoller(QuotaProvider.GOOGLE, used_wk_bps=8200, used_5h_bps=1000),
@@ -160,6 +181,7 @@ def test_pending_poll_release_survives_ttl_and_does_not_incur_concurrency_penalt
             attempt_id="a1",
             kind=TaskKind.IMPLEMENTATION,
             sensitivity=Sensitivity.IN_HOUSE,
+            requires_shell=False,
             est_wk_bps=200,
             est_5h_bps=200,
             lease_ttl_sec=30,
@@ -196,6 +218,7 @@ def test_pending_poll_release_survives_ttl_and_does_not_incur_concurrency_penalt
             attempt_id="a1",
             kind=TaskKind.IMPLEMENTATION,
             sensitivity=Sensitivity.IN_HOUSE,
+            requires_shell=False,
             est_wk_bps=200,
             est_5h_bps=200,
         )
@@ -212,7 +235,9 @@ def test_failed_renewal_persists_expiry_and_oversized_ttl_exits_2(
 ) -> None:
     clock = _StepClock(datetime(2026, 12, 24, 18, 0, 0, tzinfo=UTC))
     svc = LegionService(
-        config=LegionConfig(),
+        config=LegionConfig(
+            approvals=_ROUTING_APPROVALS,
+        ),
         state_dir=tmp_path,
         clock=clock,
         agy_poller=_FixedPoller(QuotaProvider.GOOGLE, used_wk_bps=1000, used_5h_bps=1000),
@@ -225,6 +250,7 @@ def test_failed_renewal_persists_expiry_and_oversized_ttl_exits_2(
             attempt_id="a1",
             kind=TaskKind.IMPLEMENTATION,
             sensitivity=Sensitivity.IN_HOUSE,
+            requires_shell=False,
             lease_ttl_sec=10,
         )
     )
@@ -272,7 +298,9 @@ def test_failed_renewal_persists_expiry_and_oversized_ttl_exits_2(
 def test_cli_lease_renew_and_cancel_roundtrip(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     # Seed a live lease directly via service, then exercise CLI `lease renew` and `lease cancel`.
     svc = LegionService(
-        config=LegionConfig(),
+        config=LegionConfig(
+            approvals=_ROUTING_APPROVALS,
+        ),
         state_dir=tmp_path,
         agy_poller=_FixedPoller(QuotaProvider.GOOGLE, used_wk_bps=1000, used_5h_bps=1000),
         codex_poller=_FixedPoller(QuotaProvider.OPENAI, used_wk_bps=5000),
@@ -284,6 +312,7 @@ def test_cli_lease_renew_and_cancel_roundtrip(tmp_path: Path, capsys: pytest.Cap
             attempt_id="a1",
             kind=TaskKind.IMPLEMENTATION,
             sensitivity=Sensitivity.IN_HOUSE,
+            requires_shell=False,
             assurance_tier=AssuranceTier.STANDARD,
         )
     )
@@ -323,3 +352,103 @@ def test_cli_lease_renew_and_cancel_roundtrip(tmp_path: Path, capsys: pytest.Cap
     cancel_out = json.loads(capsys.readouterr().out)
     assert cancel_out["lease"]["state"] == "cancelled"
     assert cancel_out["lease"]["cancel_reason"] == "aborted by test"
+
+
+@pytest.mark.parametrize("case", ["default", "missing", "empty", "prime", "local", "metered"])
+def test_explanation_matches_admission(tmp_path: Path, case: str) -> None:
+    from legion.config import load_config
+
+    cfg = LegionConfig()
+    if case == "missing":
+        path = tmp_path / "config.toml"
+        path.write_text('[mandatory]\nprohibitions=["gpt-6.2-sol"]\n')
+        cfg = load_config(path)
+    elif case == "empty":
+        cfg = LegionConfig(approvals=ApprovalsConfig(explicit=True))
+    elif case != "default":
+        cfg = LegionConfig(approvals=_ROUTING_APPROVALS)
+    svc = LegionService(
+        config=cfg,
+        state_dir=tmp_path,
+        agy_poller=_FixedPoller(QuotaProvider.GOOGLE, used_wk_bps=1000, used_5h_bps=1000),
+        codex_poller=_FixedPoller(QuotaProvider.OPENAI, used_wk_bps=5000),
+    )
+    sensitivity = {"local": Sensitivity.LOCAL_ONLY, "metered": Sensitivity.IN_HOUSE}.get(
+        case, Sensitivity.NONSENSITIVE
+    )
+    req = RouteRequest("c", "t", "a", TaskKind.IMPLEMENTATION, sensitivity)
+    trace = svc.explain_route(request=req)
+    assert svc.list_sessions()["active_dispatches"] == []
+    result = svc.route(req)
+    expected = {"prime": "prime", "local": "local", "metered": "codex"}.get(case)
+    assert trace.selected_adapter == expected
+    assert (result.selected.provider.value if result.selected else None) == (
+        "openai" if expected == "codex" else expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("tier", "author"), [(AssuranceTier.HIGH_ASSURANCE, Provider.OPENAI), (AssuranceTier.STANDARD, None)]
+)
+@pytest.mark.parametrize("approved", [True, False])
+def test_unknown_review_author_is_ineligible(
+    tmp_path: Path, tier: AssuranceTier, author: Provider | None, *, approved: bool
+) -> None:
+    cfg = LegionConfig(approvals=_ROUTING_APPROVALS) if approved else LegionConfig()
+    result = LegionService(config=cfg, state_dir=tmp_path).route(
+        RouteRequest(
+            "c", "t", "a", TaskKind.CODE_REVIEW, Sensitivity.NONSENSITIVE, tier, author_provider=author
+        )
+    )
+    assert result.decision == "NO_ELIGIBLE_PROVIDER"
+    assert len(result.candidates) == 2
+    assert all("REVIEW_IDENTITY_UNKNOWN" in ev.excluded_reasons for ev in result.candidates.values())
+
+
+def test_metered_profile_fallback_cooldown_and_reserve(tmp_path: Path) -> None:
+    from legion.config import OperatingProfile, ProfileConcessions, ProfilePreferences
+
+    profile = OperatingProfile(
+        name="economy",
+        preferences=ProfilePreferences(preferred_adapters=("codex",)),
+        concessions=ProfileConcessions(
+            allow_below_variant_floor=(AssuranceTier.STANDARD,),
+            allow_reserve_floor_bypass=(AssuranceTier.STANDARD,),
+        ),
+    )
+    config = LegionConfig(
+        approvals=ApprovalsConfig(
+            providers=("openai", "google"), models=("gpt-6.1-terra", "gemini-4-helium")
+        ),
+        profiles={"economy": profile},
+    )
+    now = datetime(2026, 12, 25, tzinfo=UTC)
+    svc = LegionService(
+        config=config,
+        state_dir=tmp_path,
+        clock=_StepClock(now),
+        agy_poller=_FixedPoller(QuotaProvider.GOOGLE, used_wk_bps=1000, used_5h_bps=500),
+        codex_poller=_FixedPoller(QuotaProvider.OPENAI, used_wk_bps=8500),
+    )
+    req = RouteRequest(
+        "c",
+        "t",
+        "a",
+        TaskKind.IMPLEMENTATION,
+        Sensitivity.IN_HOUSE,
+        profile="economy",
+        requires_shell=False,
+        est_wk_bps=100,
+    )
+    trace = svc.explain_route(request=req)
+    assert trace.selected_model == "gpt-6.1-terra"
+    assert set(trace.concessions_exercised) == {"allow_below_variant_floor", "allow_reserve_floor_bypass"}
+    decision = svc.route(req)
+    assert decision.dispatch_id
+    assert svc.get_dispatch(dispatch_id=decision.dispatch_id).model == "openai/gpt-6.1-terra"
+    svc._store.record_provider_cooldown(
+        provider="openai", model="gpt-6.1-terra", cooldown_sec=60, reason="test", now_utc=now
+    )
+    from dataclasses import replace
+
+    assert svc.explain_route(request=replace(req, task_id="next")).selected_adapter == "agy"

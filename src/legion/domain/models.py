@@ -359,6 +359,13 @@ class DispatchRecord:
     effort: str
     state: DispatchState
     created_at_utc: datetime
+    sensitivity: str | None = None
+    assurance_tier: str | None = None
+    profile: str | None = None
+    profile_fingerprint: str | None = None
+    author_model: str | None = None
+    author_provider: str | None = None
+    requires_shell: bool | None = None
     started_at_utc: datetime | None = None
     finished_at_utc: datetime | None = None
     exit_code: int | None = None
@@ -421,6 +428,7 @@ class RouteRequest:
     profile: str | None = None
     author_model: str | None = None
     author_dispatch_id: str | None = None
+    profile_fingerprint: str | None = None
     requires_shell: bool | None = None
 
 

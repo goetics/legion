@@ -326,9 +326,7 @@ def evaluate_review_independence(
         else:
             reasons.append(f"REVIEW_{pred.dimension.upper()}_FAILED")
 
-    # Legacy provider-only author (author is None, author_provider supplied):
-    # never grant COMPLIANT_INDEPENDENT when author model identity is unknown.
-    if author is None and author_provider is not None and required:
+    if author is None and required:
         raw_required_met = False
         effective_required_met = False
         if "REVIEW_IDENTITY_UNKNOWN" not in reasons:

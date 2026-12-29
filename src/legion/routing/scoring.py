@@ -36,6 +36,7 @@ def compute_pace_ratio(
 
 def evaluate_and_select(
     *,
+    excluded: dict[QuotaProvider, tuple[str, ...]] | None = None,
     request: RouteRequest,
     snapshots: dict[QuotaProvider, ProviderQuotaSnapshot | None],
     inflight_by_provider: dict[QuotaProvider, InflightLoad],
@@ -64,6 +65,9 @@ def evaluate_and_select(
 
         score: float | None = None
         pace_ratio: float | None = None
+        if excluded and provider in excluded:
+            eligible = False
+            reasons = excluded[provider]
         if eligible and proj_rem_wk_bps is not None:
             reset_wk = snap.reset_wk_at_utc if snap is not None else None
             pace_ratio = compute_pace_ratio(
@@ -103,10 +107,18 @@ def evaluate_and_select(
     if not eligible_candidates:
         return None, evaluations
 
-    # Deterministic selection: highest score (6dp), highest projected_rem_wk_bps, alphabetical provider.
+    preferences = config.get_profile(request.profile).preferences
+    order = preferences.preferred_adapters
+
+    def rank(provider: QuotaProvider) -> int:
+        adapter = "agy" if provider is QuotaProvider.GOOGLE else "codex"
+        return order.index(adapter) if adapter in order else len(order)
+
     winner = min(
         eligible_candidates,
         key=lambda c: (
+            rank(c.provider),
+            -(c.projected_rem_wk_bps or 0) if preferences.budget_mode == "tight" else 0,
             -round(c.score if c.score is not None else -1e9, 6),
             -(c.projected_rem_wk_bps if c.projected_rem_wk_bps is not None else -1),
             c.provider.value,

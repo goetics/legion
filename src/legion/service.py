@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import shutil
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol
 
 from legion.config import LegionConfig, resolve_shims_dir
-from legion.domain.errors import InvalidInputError, QuotaPollError
+from legion.domain.errors import ExecPolicyError, InvalidInputError, QuotaPollError
 from legion.domain.models import (
     BPS_SCALE,
     SCHEMA_VERSION,
@@ -24,6 +25,7 @@ from legion.domain.models import (
     LeaseRecord,
     LeaseState,
     MeasurementStatus,
+    ModelResolution,
     Outcome,
     Provider,
     ProviderQuotaSnapshot,
@@ -48,12 +50,13 @@ from legion.routing.policy import (
     ExplainTrace,
     check_adapter_and_model_policy,
     normalize_provider_name,
+    select_model_in_family,
 )
 from legion.state.store import MAX_LEASE_TTL_SEC, CoordStore
 from legion.telemetry.logger import TelemetryLogger
 from legion.telemetry.reporter import ReportResult, generate_report, parse_since_window
 from legion.worker.adapters import WorkerMode, WorkerProvider
-from legion.worker.capabilities import load_active_shims
+from legion.worker.capabilities import ShimOverlay, load_active_shims
 from legion.worker.diagnostics import FailureClass, append_failure_event, classify_worker_failure
 from legion.worker.runner import WorkerRunResult, run_worker
 
@@ -67,12 +70,12 @@ _WORKER_PROVIDER_MAP: dict[WorkerProvider, tuple[Provider, str]] = {
 }
 
 
-def _default_worker_model(provider: WorkerProvider, routed_model: str) -> str | None:
+def _default_worker_model(provider: WorkerProvider, routed_model: str) -> str:
     if provider == "codex":
         return routed_model.removeprefix("openai/")
     if provider == "agy":
         return routed_model.removeprefix("google/")
-    return None
+    return routed_model
 
 
 class QuotaPollerProtocol(Protocol):
@@ -189,12 +192,14 @@ class LegionService:
         self,
         *,
         config: LegionConfig,
+        shims_dir: Path | None = None,
         state_dir: Path,
         clock: Clock | None = None,
         agy_poller: QuotaPollerProtocol | None = None,
         codex_poller: QuotaPollerProtocol | None = None,
     ) -> None:
         self._config = config
+        self._shims_dir = shims_dir or resolve_shims_dir()
         self._state_dir = state_dir
         self._clock: Clock = clock or SystemClock()
         self._coord_store: CoordStore | None = None
@@ -376,7 +381,17 @@ class LegionService:
             lease_state=None,
         )
 
+    def _requires_shell(self, request: RouteRequest) -> bool:
+        return (
+            request.requires_shell
+            if request.requires_shell is not None
+            else request.kind is TaskKind.IMPLEMENTATION
+        )
+
     def route(self, request: RouteRequest) -> RouteDecision:
+        return self._evaluate_candidates(request, [])
+
+    def _evaluate_candidates(self, request: RouteRequest, trace: list[CandidateExplain]) -> RouteDecision:
         _validate_non_empty(request.campaign_id, "campaign_id")
         _validate_non_empty(request.task_id, "task_id")
         _validate_non_empty(request.attempt_id, "attempt_id")
@@ -412,14 +427,7 @@ class LegionService:
         mode: WorkerMode = (
             "implement" if norm_kind in {TaskKind.IMPLEMENTATION, TaskKind.TEST_DESIGN} else "review"
         )
-        strict_shell = (
-            request.requires_shell
-            if request.requires_shell is not None
-            else (
-                norm_kind is TaskKind.IMPLEMENTATION
-                and (self._config.approvals.explicit or self._config.get_adapter("agy").configured)
-            )
-        )
+        strict_shell = self._requires_shell(request)
         resolved_author_raw = request.author_model
         resolved_author_prov = request.author_provider.value if request.author_provider is not None else None
         if request.author_dispatch_id is not None:
@@ -427,32 +435,53 @@ class LegionService:
             resolved_author_raw = author_disp.model
             resolved_author_prov = author_disp.provider.value
         author_identity = resolve_canonical_model(resolved_author_raw)
-        shims = load_active_shims(resolve_shims_dir())
+        shims = load_active_shims(self._shims_dir)
+
+        norm_req = replace(
+            request,
+            kind=norm_kind,
+            sensitivity=norm_sensitivity,
+            assurance_tier=norm_tier,
+            profile=profile.name,
+            profile_fingerprint=profile.fingerprint(),
+            author_model=resolved_author_raw,
+            author_provider=Provider(resolved_author_prov) if resolved_author_prov else None,
+            requires_shell=strict_shell,
+        )
+
+        def evaluate(adapter: WorkerProvider | Literal["local"], model: str) -> CandidateExplain:
+            cand = check_adapter_and_model_policy(
+                config=self._config,
+                profile=profile,
+                adapter_name=adapter,
+                mode=mode,
+                raw_model=model,
+                sensitivity=norm_sensitivity,
+                assurance_tier=norm_tier,
+                kind=norm_kind,
+                requires_shell=strict_shell,
+                author_model=author_identity,
+                author_provider=resolved_author_prov,
+                shims=shims,
+            )
+            if adapter != "prime" and self._store.get_active_cooldown(
+                provider=cand.provider, now_utc=self._clock.now_utc()
+            ):
+                cand = replace(
+                    cand, eligible=False, rejection_reasons=(*cand.rejection_reasons, "PROVIDER_COOLDOWN")
+                )
+            trace.append(cand)
+            return cand
 
         warnings: list[str] = []
 
         # Non-metered fast paths: never poll cloud providers on local_only or eligible PRIME-first.
         if norm_sensitivity is Sensitivity.LOCAL_ONLY:
             resolution = self._config.resolve_model(Provider.LOCAL, norm_kind, norm_tier)
-            approved_provs = {normalize_provider_name(p) for p in self._config.approvals.providers}
-            local_reasons: list[str] = []
-            if "local" not in approved_provs:
-                local_reasons.append("PROVIDER_UNAPPROVED")
-            local_ident = resolve_canonical_model(resolution.model)
-            local_canon = local_ident.model if local_ident is not None else resolution.model
-            if local_canon not in self._config.approvals.models:
-                local_reasons.append("MODEL_UNAPPROVED")
-            if (
-                local_canon in self._config.mandatory_prohibitions
-                or "local" in self._config.mandatory_prohibitions
-            ):
-                local_reasons.append("MANDATORY_PROHIBITION")
-            if profile.restrictions.allowed_providers is not None and "local" not in {
-                normalize_provider_name(p) for p in profile.restrictions.allowed_providers
-            }:
-                local_reasons.append("PROFILE_PROVIDER_RESTRICTED")
-            if requires_cross_provider(norm_kind, norm_tier) and request.author_provider is Provider.LOCAL:
+            local_reasons = list(evaluate("local", resolution.model).rejection_reasons)
+            if requires_cross_provider(norm_kind, norm_tier) and norm_req.author_provider is Provider.LOCAL:
                 local_reasons.append("LOCAL_ONLY_SELF_REVIEW_BLOCKED")
+                trace[-1] = replace(trace[-1], eligible=False, rejection_reasons=tuple(local_reasons))
             if local_reasons:
                 return RouteDecision(
                     decision="NO_ELIGIBLE_PROVIDER",
@@ -467,19 +496,6 @@ class LegionService:
                     candidates={},
                     warnings=tuple(local_reasons),
                 )
-            norm_req = RouteRequest(
-                campaign_id=request.campaign_id,
-                task_id=request.task_id,
-                attempt_id=request.attempt_id,
-                kind=norm_kind,
-                sensitivity=norm_sensitivity,
-                assurance_tier=norm_tier,
-                author_provider=request.author_provider,
-                allow_prime=request.allow_prime,
-                lease_ttl_sec=request.lease_ttl_sec,
-                refresh=request.refresh,
-                dry_run=request.dry_run,
-            )
             dispatch_id, replayed = self._store.admit_non_metered_dispatch(
                 request=norm_req,
                 resolution=resolution,
@@ -506,39 +522,13 @@ class LegionService:
             and request.allow_prime
         ):
             prime_res = self._config.resolve_model(Provider.PRIME, norm_kind, norm_tier)
-            prime_policy = check_adapter_and_model_policy(
-                config=self._config,
-                profile=profile,
-                adapter_name="prime",
-                mode="implement",
-                raw_model=prime_res.model,
-                sensitivity=norm_sensitivity,
-                assurance_tier=norm_tier,
-                kind=norm_kind,
-                requires_shell=strict_shell,
-                author_model=author_identity,
-                author_provider=resolved_author_prov,
-                shims=shims,
-            )
+            prime_policy = evaluate("prime", prime_res.model)
             if not prime_policy.eligible:
                 warnings.append(
                     f"PRIME_POLICY_EXCLUDED: {','.join(prime_policy.rejection_reasons)}; falling back"
                 )
             else:
                 prime_cfg = self._config.get_adapter("prime")
-                norm_req = RouteRequest(
-                    campaign_id=request.campaign_id,
-                    task_id=request.task_id,
-                    attempt_id=request.attempt_id,
-                    kind=norm_kind,
-                    sensitivity=norm_sensitivity,
-                    assurance_tier=norm_tier,
-                    author_provider=request.author_provider,
-                    allow_prime=request.allow_prime,
-                    lease_ttl_sec=request.lease_ttl_sec,
-                    refresh=request.refresh,
-                    dry_run=request.dry_run,
-                )
                 dispatch_id, replayed, prime_warn = self._store.admit_prime_dispatch_atomically(
                     request=norm_req,
                     resolution=prime_res,
@@ -546,6 +536,7 @@ class LegionService:
                     clock=self._clock,
                 )
                 if prime_warn is not None:
+                    trace[-1] = replace(prime_policy, eligible=False, rejection_reasons=(prime_warn,))
                     warnings.append(prime_warn)
                 else:
                     return RouteDecision(
@@ -571,27 +562,37 @@ class LegionService:
             QuotaProvider.GOOGLE: "agy",
             QuotaProvider.OPENAI: "codex",
         }
+        resolutions: dict[QuotaProvider, ModelResolution] = {}
         eligible_metered: list[QuotaProvider] = []
         for qprov, adapter_name in metered_adapter_map.items():
             cand_res = self._config.resolve_model(Provider(qprov.value), norm_kind, norm_tier)
-            enforce_provenance = (
-                author_identity is not None or self._config.approvals.explicit or request.profile is not None
-            )
-            eff_author_prov = resolved_author_prov if enforce_provenance else None
-            cpol = check_adapter_and_model_policy(
-                config=self._config,
-                profile=profile,
-                adapter_name=adapter_name,
-                mode=mode,
-                raw_model=cand_res.model,
-                sensitivity=norm_sensitivity,
-                assurance_tier=norm_tier,
-                kind=norm_kind if enforce_provenance else TaskKind.IMPLEMENTATION,
-                requires_shell=strict_shell,
-                author_model=author_identity,
-                author_provider=eff_author_prov,
-                shims=shims,
-            )
+            cpol = evaluate(adapter_name, cand_res.model)
+            identity = resolve_canonical_model(cand_res.model)
+            if identity and not cpol.eligible and "PROVIDER_COOLDOWN" not in cpol.rejection_reasons:
+                fallback, _ = select_model_in_family(
+                    config=self._config,
+                    profile=profile,
+                    adapter_name=adapter_name,
+                    family=identity.family,
+                    target_variant=identity.variant,
+                    variant_floor=identity.variant,
+                    variant_ceiling=identity.variant,
+                    assurance_tier=norm_tier,
+                    mode=mode,
+                    sensitivity=norm_sensitivity,
+                    kind=norm_kind,
+                    requires_shell=strict_shell,
+                    author_model=author_identity,
+                    author_provider=resolved_author_prov,
+                    shims=shims,
+                )
+                if fallback:
+                    cpol = fallback
+                    trace[-1] = cpol
+                    cand_res = replace(
+                        cand_res, model=f"{qprov.value}/{cpol.model}", harness_alias=cpol.model
+                    )
+            resolutions[qprov] = cand_res
             metered_policy[qprov] = cpol
             if cpol.eligible:
                 eligible_metered.append(qprov)
@@ -654,24 +655,10 @@ class LegionService:
         )
         warnings.extend(quota_res.warnings)
 
-        norm_req = RouteRequest(
-            campaign_id=request.campaign_id,
-            task_id=request.task_id,
-            attempt_id=request.attempt_id,
-            kind=norm_kind,
-            sensitivity=norm_sensitivity,
-            assurance_tier=norm_tier,
-            author_provider=request.author_provider,
-            est_tokens=est_tokens,
-            est_5h_bps=req_5h_bps,
-            est_wk_bps=req_wk_bps,
-            allow_prime=request.allow_prime,
-            lease_ttl_sec=request.lease_ttl_sec,
-            refresh=request.refresh,
-            dry_run=request.dry_run,
-        )
-
+        norm_req = replace(norm_req, est_tokens=est_tokens, est_5h_bps=req_5h_bps, est_wk_bps=req_wk_bps)
         winner, lease, dispatch_id, replayed, evaluations = self._store.admit_route_atomically(
+            resolutions=resolutions,
+            excluded={q: c.rejection_reasons for q, c in metered_policy.items() if not c.eligible},
             request=norm_req,
             est_tokens=est_tokens,
             req_5h_bps=req_5h_bps,
@@ -679,44 +666,6 @@ class LegionService:
             clock=self._clock,
             config=self._config,
         )
-
-        if winner is not None and winner not in eligible_metered:
-            if lease is not None:
-                self._store.cancel_lease(
-                    lease.lease_id,
-                    reason=f"policy excluded: {','.join(metered_policy[winner].rejection_reasons)}",
-                    clock=self._clock,
-                )
-            merged = dict(evaluations)
-            for qp, cpol in metered_policy.items():
-                if not cpol.eligible:
-                    merged[qp] = CandidateEvaluation(
-                        provider=qp,
-                        eligible=False,
-                        excluded_reasons=cpol.rejection_reasons,
-                        score=None,
-                        pace_ratio=None,
-                        used_wk_bps=None,
-                        used_5h_bps=None,
-                        inflight_wk_bps=0,
-                        inflight_5h_bps=0,
-                        active_leases=0,
-                        projected_rem_wk_bps=None,
-                        projected_used_5h_bps=None,
-                    )
-            return RouteDecision(
-                decision="NO_ELIGIBLE_PROVIDER",
-                campaign_id=request.campaign_id,
-                task_id=request.task_id,
-                attempt_id=request.attempt_id,
-                lease_id=None,
-                lease_replayed=False,
-                selected=None,
-                selected_score=None,
-                selected_pace_ratio=None,
-                candidates=merged,
-                warnings=tuple(warnings),
-            )
 
         if winner is None:
             return RouteDecision(
@@ -733,7 +682,7 @@ class LegionService:
                 warnings=tuple(warnings),
             )
 
-        selected_model = self._config.resolve_model(Provider(winner.value), norm_kind, norm_tier)
+        selected_model = resolutions[winner]
         winner_eval = evaluations.get(winner)
         return RouteDecision(
             decision="SELECTED",
@@ -761,6 +710,71 @@ class LegionService:
         if lease_id is not None:
             _validate_non_empty(lease_id, "lease_id")
         return self._store.get_dispatch(dispatch_id=dispatch_id, lease_id=lease_id)
+
+    def _record_finished(self, dispatch: DispatchRecord, outcome: Outcome, notes: str | None) -> RecordResult:
+        return self.record_attempt(
+            AttemptEvent(
+                event_id=str(uuid.uuid4()),
+                recorded_at_utc=dispatch.finished_at_utc or self._clock.now_utc(),
+                campaign_id=dispatch.campaign_id,
+                task_id=dispatch.task_id,
+                attempt_id=dispatch.attempt_id,
+                provider=dispatch.provider,
+                model=dispatch.model,
+                kind=dispatch.kind,
+                outcome=outcome,
+                lease_id=dispatch.lease_id,
+                role=dispatch.role,
+                effort=dispatch.effort,
+                measurement_status=MeasurementStatus.MEASURED,
+                input_tokens=dispatch.input_tokens,
+                cached_input_tokens=dispatch.cached_input_tokens,
+                output_tokens=dispatch.output_tokens,
+                reasoning_tokens=dispatch.reasoning_tokens,
+                total_tokens=dispatch.total_tokens,
+                cost_usd=dispatch.cost_usd,
+                duration_sec=round(dispatch.duration_sec, 3) if dispatch.duration_sec is not None else None,
+                notes=notes,
+            )
+        )
+
+    def _revalidate(
+        self, d: DispatchRecord, adapter: WorkerProvider | Literal["local"]
+    ) -> tuple[ShimOverlay, ...]:
+        if (
+            not d.profile
+            or not d.profile_fingerprint
+            or not d.sensitivity
+            or not d.assurance_tier
+            or d.requires_shell is None
+        ):
+            raise ExecPolicyError("Missing dispatch policy context; route again")
+        shims = load_active_shims(self._shims_dir)
+        profile = self._config.get_profile(d.profile)
+        mode: WorkerMode = (
+            "implement" if d.kind in {TaskKind.IMPLEMENTATION, TaskKind.TEST_DESIGN} else "review"
+        )
+        pol = check_adapter_and_model_policy(
+            config=self._config,
+            profile=profile,
+            adapter_name=adapter,
+            mode=mode,
+            raw_model=d.model,
+            sensitivity=Sensitivity(d.sensitivity),
+            assurance_tier=AssuranceTier(d.assurance_tier),
+            kind=d.kind,
+            requires_shell=d.requires_shell,
+            author_model=resolve_canonical_model(d.author_model),
+            author_provider=d.author_provider,
+            shims=shims,
+        )
+        if not pol.eligible:
+            raise ExecPolicyError(f"Dispatch blocked by live policy: {','.join(pol.rejection_reasons)}")
+        if profile.fingerprint() != d.profile_fingerprint:
+            raise ExecPolicyError("Dispatch profile changed; route again")
+        if self._store.get_active_cooldown(provider=pol.provider, now_utc=self._clock.now_utc()):
+            raise ExecPolicyError("Provider cooldown active")
+        return shims
 
     def exec_dispatch(
         self,
@@ -790,7 +804,30 @@ class LegionService:
 
         target_disp = self._store.get_dispatch(dispatch_id=dispatch_id, lease_id=lease_id)
         allowed_bins = self._config.allowed_binaries_for(target_disp.provider)
-        cmd_basename = Path(cmd[0]).name
+        adapter: WorkerProvider | Literal["local"] = next(
+            (a for a, (p, _) in _WORKER_PROVIDER_MAP.items() if p == target_disp.provider), "local"
+        )
+        self._revalidate(target_disp, adapter)
+        configured = self._config.get_adapter(adapter).executable
+        if not configured:
+            if adapter == "local":
+                raise ExecPolicyError("Local execution requires a configured executable")
+            configured = _WORKER_PROVIDER_MAP[adapter][1]
+        for index, arg in enumerate(cmd[1:], start=1):
+            if arg in ("-m", "--model") or arg.startswith("--model="):
+                raw = (
+                    arg.partition("=")[2]
+                    if "=" in arg
+                    else (cmd[index + 1] if index + 1 < len(cmd) else None)
+                )
+                if resolve_canonical_model(raw) != resolve_canonical_model(target_disp.model):
+                    raise ExecPolicyError("Command model conflicts with routed dispatch")
+        actual = shutil.which(cmd[0])
+        expected = shutil.which(configured)
+        if not actual or not expected or Path(actual).resolve() != Path(expected).resolve():
+            raise ExecPolicyError("Command does not match configured adapter executable")
+        cmd = (str(Path(expected).absolute()), *cmd[1:])
+        cmd_basename = Path(expected).name
 
         claimed_disp, lease_rec = self._store.claim_dispatch_for_exec(
             dispatch_id=target_disp.dispatch_id,
@@ -833,6 +870,7 @@ class LegionService:
         lease_state: LeaseState | None = None
         recorded_event_id: str | None = None
         recorded_outcome: Outcome | None = None
+        notes: str | None = None
 
         if run_res.interrupted_signal is not None:
             final_disp_state = DispatchState.CANCELLED
@@ -843,29 +881,8 @@ class LegionService:
                     clock=self._clock,
                 )
                 lease_state = cancelled.state
-            rec = self.record_attempt(
-                AttemptEvent(
-                    event_id=str(uuid.uuid4()),
-                    recorded_at_utc=finished_now,
-                    campaign_id=claimed_disp.campaign_id,
-                    task_id=claimed_disp.task_id,
-                    attempt_id=claimed_disp.attempt_id,
-                    provider=claimed_disp.provider,
-                    model=claimed_disp.model,
-                    kind=claimed_disp.kind,
-                    outcome=Outcome.CANCELLED,
-                    lease_id=claimed_disp.lease_id,
-                    role=claimed_disp.role,
-                    effort=claimed_disp.effort,
-                    measurement_status=MeasurementStatus.MEASURED,
-                    duration_sec=round(run_res.duration_sec, 3),
-                    notes=f"exec interrupted by signal {run_res.interrupted_signal}",
-                )
-            )
-            recorded_event_id = rec.event_id
+            notes = f"exec interrupted by signal {run_res.interrupted_signal}"
             recorded_outcome = Outcome.CANCELLED
-            if rec.lease_state is not None:
-                lease_state = rec.lease_state
         elif run_res.spawn_error is not None:
             final_disp_state = DispatchState.FAILED
             if claimed_disp.lease_id is not None:
@@ -875,101 +892,20 @@ class LegionService:
                     clock=self._clock,
                 )
                 lease_state = cancelled.state
-            rec = self.record_attempt(
-                AttemptEvent(
-                    event_id=str(uuid.uuid4()),
-                    recorded_at_utc=finished_now,
-                    campaign_id=claimed_disp.campaign_id,
-                    task_id=claimed_disp.task_id,
-                    attempt_id=claimed_disp.attempt_id,
-                    provider=claimed_disp.provider,
-                    model=claimed_disp.model,
-                    kind=claimed_disp.kind,
-                    outcome=Outcome.ERROR,
-                    lease_id=claimed_disp.lease_id,
-                    role=claimed_disp.role,
-                    effort=claimed_disp.effort,
-                    measurement_status=MeasurementStatus.MEASURED,
-                    duration_sec=round(run_res.duration_sec, 3),
-                    notes=f"exec spawn failed: {_sanitize_error_diagnostic(run_res.spawn_error, 256)}",
-                )
-            )
-            recorded_event_id = rec.event_id
+            notes = f"exec spawn failed: {_sanitize_error_diagnostic(run_res.spawn_error, 256)}"
             recorded_outcome = Outcome.ERROR
-            if rec.lease_state is not None:
-                lease_state = rec.lease_state
         elif run_res.timed_out:
             final_disp_state = DispatchState.TIMED_OUT
-            rec = self.record_attempt(
-                AttemptEvent(
-                    event_id=str(uuid.uuid4()),
-                    recorded_at_utc=finished_now,
-                    campaign_id=claimed_disp.campaign_id,
-                    task_id=claimed_disp.task_id,
-                    attempt_id=claimed_disp.attempt_id,
-                    provider=claimed_disp.provider,
-                    model=claimed_disp.model,
-                    kind=claimed_disp.kind,
-                    outcome=Outcome.STALL_RETRY,
-                    lease_id=claimed_disp.lease_id,
-                    role=claimed_disp.role,
-                    effort=claimed_disp.effort,
-                    measurement_status=MeasurementStatus.MEASURED,
-                    duration_sec=round(run_res.duration_sec, 3),
-                    notes=f"exec timed out after {timeout_sec:.1f}s" if timeout_sec else "exec timed out",
-                )
-            )
-            recorded_event_id = rec.event_id
+            notes = f"exec timed out after {timeout_sec:.1f}s" if timeout_sec else "exec timed out"
             recorded_outcome = Outcome.STALL_RETRY
-            lease_state = rec.lease_state
         elif run_res.exit_code != 0:
             final_disp_state = DispatchState.FAILED
-            rec = self.record_attempt(
-                AttemptEvent(
-                    event_id=str(uuid.uuid4()),
-                    recorded_at_utc=finished_now,
-                    campaign_id=claimed_disp.campaign_id,
-                    task_id=claimed_disp.task_id,
-                    attempt_id=claimed_disp.attempt_id,
-                    provider=claimed_disp.provider,
-                    model=claimed_disp.model,
-                    kind=claimed_disp.kind,
-                    outcome=Outcome.ERROR,
-                    lease_id=claimed_disp.lease_id,
-                    role=claimed_disp.role,
-                    effort=claimed_disp.effort,
-                    measurement_status=MeasurementStatus.MEASURED,
-                    duration_sec=round(run_res.duration_sec, 3),
-                    notes=f"exec exited with code {run_res.exit_code}",
-                )
-            )
-            recorded_event_id = rec.event_id
+            notes = f"exec exited with code {run_res.exit_code}"
             recorded_outcome = Outcome.ERROR
-            lease_state = rec.lease_state
         else:
             final_disp_state = DispatchState.COMPLETED
             if on_zero == "accept":
-                rec = self.record_attempt(
-                    AttemptEvent(
-                        event_id=str(uuid.uuid4()),
-                        recorded_at_utc=finished_now,
-                        campaign_id=claimed_disp.campaign_id,
-                        task_id=claimed_disp.task_id,
-                        attempt_id=claimed_disp.attempt_id,
-                        provider=claimed_disp.provider,
-                        model=claimed_disp.model,
-                        kind=claimed_disp.kind,
-                        outcome=Outcome.ACCEPTED,
-                        lease_id=claimed_disp.lease_id,
-                        role=claimed_disp.role,
-                        effort=claimed_disp.effort,
-                        measurement_status=MeasurementStatus.MEASURED,
-                        duration_sec=round(run_res.duration_sec, 3),
-                    )
-                )
-                recorded_event_id = rec.event_id
                 recorded_outcome = Outcome.ACCEPTED
-                lease_state = rec.lease_state
             elif claimed_disp.lease_id is not None:
                 lease_state = self._store.mark_lease_pending_poll_release(
                     claimed_disp.lease_id,
@@ -987,6 +923,10 @@ class LegionService:
             duration_sec=run_res.duration_sec,
             finished_at_utc=finished_now,
         )
+        if recorded_outcome is not None:
+            rec = self._record_finished(final_disp, recorded_outcome, notes)
+            recorded_event_id = rec.event_id
+            lease_state = rec.lease_state or lease_state
         return ExecResult(
             dispatch=final_disp,
             lease_state=lease_state,
@@ -1013,7 +953,7 @@ class LegionService:
         model: str | None = None,
         effort: str | None = None,
         gate_cmd: str | None = None,
-        max_turns: int = 15,
+        max_turns: int | None = None,
         timeout_sec: float | None = None,
         strict_ignored: bool = False,
         strict_suppressions: bool = False,
@@ -1042,27 +982,12 @@ class LegionService:
         if model is not None:
             req_ident = resolve_canonical_model(model)
             disp_ident = resolve_canonical_model(existing.model)
-            if req_ident is not None and disp_ident is not None and req_ident.model != disp_ident.model:
+            if req_ident is None or disp_ident is None or req_ident.model != disp_ident.model:
                 raise InvalidInputError(
                     f"Model override {model!r} conflicts with routed dispatch model {existing.model!r}"
                 )
-        live_pol = check_adapter_and_model_policy(
-            config=self._config,
-            profile=self._config.get_profile(),
-            adapter_name=provider,
-            mode=mode,
-            raw_model=existing.model,
-            sensitivity=Sensitivity.NONSENSITIVE,
-            assurance_tier=AssuranceTier.STANDARD,
-            kind=existing.kind,
-            requires_shell=(mode == "implement" and self._config.approvals.explicit),
-            shims=load_active_shims(resolve_shims_dir()),
-        )
-        if not live_pol.eligible:
-            raise InvalidInputError(
-                f"Dispatch {existing.dispatch_id!r} blocked by live policy: {','.join(live_pol.rejection_reasons)}"
-            )
-
+        shims = self._revalidate(existing, provider)
+        binary_name = Path(self._config.get_adapter(provider).executable or binary_name).name
         allowed_bins = self._config.exec_allowed_binaries.get(existing.provider, ())
         claimed_disp, lease_rec = self._store.claim_dispatch_for_exec(
             dispatch_id=dispatch_id,
@@ -1094,6 +1019,8 @@ class LegionService:
 
         try:
             worker_res = run_worker(
+                adapter=self._config.get_adapter(provider),
+                shims=shims,
                 repo_root=repo_root,
                 state_dir=self._state_dir,
                 provider=provider,
@@ -1140,6 +1067,7 @@ class LegionService:
         lease_state: LeaseState | None = None
         recorded_event_id: str | None = None
         recorded_outcome: Outcome | None = None
+        notes: str | None = None
 
         if worker_res.spawn_error is not None:
             final_disp_state = DispatchState.FAILED
@@ -1150,130 +1078,23 @@ class LegionService:
                     clock=self._clock,
                 )
                 lease_state = cancelled.state
-            rec = self.record_attempt(
-                AttemptEvent(
-                    event_id=str(uuid.uuid4()),
-                    recorded_at_utc=finished_now,
-                    campaign_id=claimed_disp.campaign_id,
-                    task_id=claimed_disp.task_id,
-                    attempt_id=claimed_disp.attempt_id,
-                    provider=claimed_disp.provider,
-                    model=claimed_disp.model,
-                    kind=claimed_disp.kind,
-                    outcome=Outcome.ERROR,
-                    lease_id=claimed_disp.lease_id,
-                    role=claimed_disp.role,
-                    effort=claimed_disp.effort,
-                    measurement_status=MeasurementStatus.MEASURED,
-                    input_tokens=u_in,
-                    cached_input_tokens=u_cached,
-                    output_tokens=u_out,
-                    reasoning_tokens=u_reason,
-                    total_tokens=u_total,
-                    duration_sec=round(worker_res.duration_sec, 3),
-                    cost_usd=u_cost,
-                    notes=f"worker spawn failed: {_sanitize_error_diagnostic(worker_res.spawn_error, 256)}",
-                )
-            )
-            recorded_event_id = rec.event_id
+            notes = f"worker spawn failed: {_sanitize_error_diagnostic(worker_res.spawn_error, 256)}"
             recorded_outcome = Outcome.ERROR
-            if rec.lease_state is not None:
-                lease_state = rec.lease_state
         elif worker_res.timed_out:
             final_disp_state = DispatchState.TIMED_OUT
-            rec = self.record_attempt(
-                AttemptEvent(
-                    event_id=str(uuid.uuid4()),
-                    recorded_at_utc=finished_now,
-                    campaign_id=claimed_disp.campaign_id,
-                    task_id=claimed_disp.task_id,
-                    attempt_id=claimed_disp.attempt_id,
-                    provider=claimed_disp.provider,
-                    model=claimed_disp.model,
-                    kind=claimed_disp.kind,
-                    outcome=Outcome.STALL_RETRY,
-                    lease_id=claimed_disp.lease_id,
-                    role=claimed_disp.role,
-                    effort=claimed_disp.effort,
-                    measurement_status=MeasurementStatus.MEASURED,
-                    input_tokens=u_in,
-                    cached_input_tokens=u_cached,
-                    output_tokens=u_out,
-                    reasoning_tokens=u_reason,
-                    total_tokens=u_total,
-                    duration_sec=round(worker_res.duration_sec, 3),
-                    cost_usd=u_cost,
-                    notes=(
-                        f"worker timed out after {timeout_sec:.1f}s" if timeout_sec else "worker timed out"
-                    ),
-                )
-            )
-            recorded_event_id = rec.event_id
+            notes = f"worker timed out after {timeout_sec:.1f}s" if timeout_sec else "worker timed out"
             recorded_outcome = Outcome.STALL_RETRY
-            lease_state = rec.lease_state
         elif worker_res.exit_code != 0:
             final_disp_state = DispatchState.FAILED
-            rec = self.record_attempt(
-                AttemptEvent(
-                    event_id=str(uuid.uuid4()),
-                    recorded_at_utc=finished_now,
-                    campaign_id=claimed_disp.campaign_id,
-                    task_id=claimed_disp.task_id,
-                    attempt_id=claimed_disp.attempt_id,
-                    provider=claimed_disp.provider,
-                    model=claimed_disp.model,
-                    kind=claimed_disp.kind,
-                    outcome=Outcome.ERROR,
-                    lease_id=claimed_disp.lease_id,
-                    role=claimed_disp.role,
-                    effort=claimed_disp.effort,
-                    measurement_status=MeasurementStatus.MEASURED,
-                    input_tokens=u_in,
-                    cached_input_tokens=u_cached,
-                    output_tokens=u_out,
-                    reasoning_tokens=u_reason,
-                    total_tokens=u_total,
-                    duration_sec=round(worker_res.duration_sec, 3),
-                    cost_usd=u_cost,
-                    notes=f"worker exited with code {worker_res.exit_code}",
-                )
-            )
-            recorded_event_id = rec.event_id
+            notes = f"worker exited with code {worker_res.exit_code}"
             recorded_outcome = Outcome.ERROR
-            lease_state = rec.lease_state
         else:
             policy_failed = mode == "implement" and (
                 worker_res.check_result is None or not worker_res.check_result.ok
             )
             final_disp_state = DispatchState.FAILED if policy_failed else DispatchState.COMPLETED
             if on_zero == "accept" and not policy_failed:
-                rec = self.record_attempt(
-                    AttemptEvent(
-                        event_id=str(uuid.uuid4()),
-                        recorded_at_utc=finished_now,
-                        campaign_id=claimed_disp.campaign_id,
-                        task_id=claimed_disp.task_id,
-                        attempt_id=claimed_disp.attempt_id,
-                        provider=claimed_disp.provider,
-                        model=claimed_disp.model,
-                        kind=claimed_disp.kind,
-                        outcome=Outcome.ACCEPTED,
-                        lease_id=claimed_disp.lease_id,
-                        role=claimed_disp.role,
-                        effort=claimed_disp.effort,
-                        measurement_status=MeasurementStatus.MEASURED,
-                        input_tokens=u_in,
-                        cached_input_tokens=u_cached,
-                        output_tokens=u_out,
-                        reasoning_tokens=u_reason,
-                        total_tokens=u_total,
-                        duration_sec=round(worker_res.duration_sec, 3),
-                        cost_usd=u_cost,
-                    )
-                )
-                recorded_event_id = rec.event_id
                 recorded_outcome = Outcome.ACCEPTED
-                lease_state = rec.lease_state
             elif claimed_disp.lease_id is not None:
                 lease_state = self._store.mark_lease_pending_poll_release(
                     claimed_disp.lease_id,
@@ -1284,7 +1105,7 @@ class LegionService:
                     completed_at_utc=finished_now,
                 )
 
-        self._store.finish_dispatch(
+        final_disp = self._store.finish_dispatch(
             claimed_disp.dispatch_id,
             state=final_disp_state,
             exit_code=worker_res.exit_code,
@@ -1298,7 +1119,11 @@ class LegionService:
             cost_usd=u_cost,
         )
 
-        # Classify failures & record cooldown AFTER terminalizing dispatch so I/O errors never strand it (M4).
+        if recorded_outcome is not None:
+            rec = self._record_finished(final_disp, recorded_outcome, notes)
+            recorded_event_id = rec.event_id
+            lease_state = rec.lease_state or lease_state
+        # Diagnostics are best effort once the dispatch is terminal.
         if (
             worker_res.spawn_error is not None
             or worker_res.timed_out
@@ -1375,59 +1200,67 @@ class LegionService:
     def explain_route(
         self,
         *,
-        kind: TaskKind,
-        sensitivity: Sensitivity,
-        assurance_tier: AssuranceTier,
+        request: RouteRequest | None = None,
+        kind: TaskKind = TaskKind.IMPLEMENTATION,
+        sensitivity: Sensitivity = Sensitivity.NONSENSITIVE,
+        assurance_tier: AssuranceTier = AssuranceTier.STANDARD,
         profile_name: str | None = None,
         author_model_raw: str | None = None,
         author_dispatch_id: str | None = None,
         author_provider: str | None = None,
         requires_shell: bool | None = None,
+        allow_prime: bool = True,
     ) -> ExplainTrace:
-        """Side-effect-free routing explanation using the unified PolicyEngine."""
-        profile = self._config.get_profile(profile_name)
-        mode: WorkerMode = (
-            "implement" if kind in {TaskKind.IMPLEMENTATION, TaskKind.TEST_DESIGN} else "review"
+        req = request or RouteRequest(
+            "explain",
+            "explain",
+            uuid.uuid4().hex,
+            kind,
+            sensitivity,
+            assurance_tier,
+            profile=profile_name,
+            author_model=author_model_raw,
+            author_dispatch_id=author_dispatch_id,
+            author_provider=Provider(author_provider) if author_provider else None,
+            requires_shell=requires_shell,
+            allow_prime=allow_prime,
         )
-        req_shell = (kind is TaskKind.IMPLEMENTATION) if requires_shell is None else requires_shell
-
-        resolved_author_raw = author_model_raw
-        if author_dispatch_id is not None:
-            disp = self._store.get_dispatch(dispatch_id=author_dispatch_id)
-            resolved_author_raw = disp.model
-            author_provider = disp.provider.value
-        author_identity = resolve_canonical_model(resolved_author_raw)
-
         candidates: list[CandidateExplain] = []
-        selected: CandidateExplain | None = None
-        adapter_pairs: tuple[tuple[WorkerProvider, Provider], ...] = (
-            ("prime", Provider.PRIME),
-            ("codex", Provider.OPENAI),
-            ("agy", Provider.GOOGLE),
-            ("claude", Provider.ANTHROPIC),
+        decision = self._evaluate_candidates(replace(req, dry_run=True), candidates)
+        profile = self._config.get_profile(req.profile)
+        kind, sensitivity, assurance_tier = req.kind, req.sensitivity, req.assurance_tier
+        req_shell = self._requires_shell(req)
+        author_identity = resolve_canonical_model(
+            self._store.get_dispatch(dispatch_id=req.author_dispatch_id).model
+            if req.author_dispatch_id
+            else req.author_model
         )
-        for adapter_name, prov_enum in adapter_pairs:
-            if prov_enum is Provider.ANTHROPIC:
-                cand_model = "claude-sonnet-5.5"
-            else:
-                cand_model = self._config.resolve_model(prov_enum, kind, assurance_tier).model
-            cand = check_adapter_and_model_policy(
-                config=self._config,
-                profile=profile,
-                adapter_name=adapter_name,
-                mode=mode,
-                raw_model=cand_model,
-                sensitivity=sensitivity,
-                assurance_tier=assurance_tier,
-                kind=kind,
-                requires_shell=req_shell,
-                author_model=author_identity,
-                author_provider=author_provider,
-            )
-            candidates.append(cand)
-            if cand.eligible and selected is None:
-                selected = cand
+        for i, cand in enumerate(candidates):
+            if cand.provider in ("google", "openai"):
+                ev = decision.candidates.get(QuotaProvider(cand.provider))
+                if ev and not ev.eligible:
+                    candidates[i] = replace(cand, eligible=False, rejection_reasons=ev.excluded_reasons)
+        selected = next(
+            (
+                c
+                for c in candidates
+                if decision.selected
+                and c.provider == normalize_provider_name(decision.selected.provider.value)
+            ),
+            None,
+        )
 
+        if selected and selected.provider in ("google", "openai") and kind is TaskKind.IMPLEMENTATION:
+            selected_eval = decision.candidates.get(QuotaProvider(selected.provider))
+            if (
+                selected_eval
+                and selected_eval.projected_rem_wk_bps is not None
+                and selected_eval.projected_rem_wk_bps <= self._config.reserve_floor_bps
+            ):
+                selected = replace(
+                    selected,
+                    concessions_exercised=(*selected.concessions_exercised, "allow_reserve_floor_bypass"),
+                )
         concessions_avail: list[str] = []
         if assurance_tier in profile.concessions.allow_below_variant_floor:
             concessions_avail.append("allow_below_variant_floor")
@@ -1450,6 +1283,7 @@ class LegionService:
             selected_model=selected.model if selected is not None else None,
             selected_adapter=selected.adapter if selected is not None else None,
             selected_provider=selected.provider if selected is not None else None,
+            warnings=decision.warnings,
             concessions_available=tuple(concessions_avail),
             concessions_exercised=selected.concessions_exercised if selected is not None else (),
         )

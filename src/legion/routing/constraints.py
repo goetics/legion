@@ -65,7 +65,12 @@ def evaluate_hard_constraints(
     proj_rem_wk_bps = max(0, BPS_SCALE - proj_used_wk_bps)
     if proj_rem_wk_bps <= 0:
         reasons.append("WEEKLY_EXHAUSTED")
-    elif request.kind is TaskKind.IMPLEMENTATION and proj_rem_wk_bps <= config.reserve_floor_bps:
+    elif (
+        request.kind is TaskKind.IMPLEMENTATION
+        and proj_rem_wk_bps <= config.reserve_floor_bps
+        and request.assurance_tier
+        not in config.get_profile(request.profile).concessions.allow_reserve_floor_bypass
+    ):
         reasons.append("WEEKLY_RESERVE_FLOOR")
 
     # 5. Google 5-hour cliff guard.

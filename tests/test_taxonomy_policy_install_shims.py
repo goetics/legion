@@ -183,6 +183,7 @@ def test_positive_approval_deployments_and_profile_bounds() -> None:
         kind=TaskKind.CODE_REVIEW,
         requires_shell=False,
         deployment=dep_local,
+        author_model=resolve_canonical_model("gpt-6.2-sol"),
     )
     assert c_local.eligible
     c_or = check_adapter_and_model_policy(
@@ -404,6 +405,7 @@ def test_prime_concurrency_cooldown_and_explain_cli(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     cfg = LegionConfig(
+        approvals=ApprovalsConfig(providers=("prime-intellect",), models=("intellect-4",)),
         adapters={
             **LegionConfig().adapters,
             "prime": AdapterConfig(
@@ -413,7 +415,7 @@ def test_prime_concurrency_cooldown_and_explain_cli(
                 max_concurrent_sessions=1,
                 rate_limit_cooldown_sec=90,
             ),
-        }
+        },
     )
     svc = LegionService(config=cfg, state_dir=tmp_path)
     # First PRIME route succeeds and occupies the single active slot.
@@ -424,9 +426,16 @@ def test_prime_concurrency_cooldown_and_explain_cli(
     assert len(sess["active_dispatches"]) == 1  # type: ignore[arg-type]
 
     # Side-effect-free explain CLI does not mutate state or acquire leases.
+    config = tmp_path / "explain.toml"
+    config.write_text("""[approvals]
+providers=["local"]
+models=["qwen4-35b-a3b"]
+""")
     rc = main(
         [
             "route",
+            "--config",
+            str(config),
             "--campaign-id",
             "c2",
             "--task-id",
@@ -436,7 +445,7 @@ def test_prime_concurrency_cooldown_and_explain_cli(
             "--kind",
             "CODE_REVIEW",
             "--sensitivity",
-            "nonsensitive",
+            "local_only",
             "--author-model",
             "intellect-4",
             "--explain",
@@ -634,12 +643,13 @@ def test_review_regressions_live_policy_roundtrip_revocation_and_narrowing(
 
     # H6: Atomic PRIME replay succeeds even when capacity is saturated.
     p_cfg = LegionConfig(
+        approvals=ApprovalsConfig(providers=("prime-intellect",), models=("intellect-4",)),
         adapters={
             **LegionConfig().adapters,
             "prime": AdapterConfig(
                 name="prime", enabled=True, enabled_modes=("implement",), max_concurrent_sessions=1
             ),
-        }
+        },
     )
     p_svc = LegionService(config=p_cfg, state_dir=tmp_path / "prime_state")
     r1 = p_svc.route(RouteRequest("c1", "t1", "a1", TaskKind.IMPLEMENTATION, Sensitivity.NONSENSITIVE))
@@ -670,3 +680,34 @@ def test_review_regressions_live_policy_roundtrip_revocation_and_narrowing(
     redacted = redact_diagnostic_text("Authorization: Bearer secret_token_12345 api_key=my_secret_999")
     assert "secret_token_12345" not in redacted
     assert "my_secret_999" not in redacted
+
+
+def test_install_edit_preserves_comments_and_dates(tmp_path: Path) -> None:
+    cfg = tmp_path / "config.toml"
+    original = "# retain this\ncreated = 2026-12-01T13:00:00Z # UTC\n"
+    cfg.write_text(original + "[adapters.codex]\nenabled = true # switch\n")
+    set_adapter_enabled(adapter_name="codex", enabled=False, config_path=cfg)
+    assert original in cfg.read_text()
+    assert "enabled = false # switch" in cfg.read_text()
+
+
+def test_mismatched_shim_is_ignored(tmp_path: Path) -> None:
+    (tmp_path / "0123456789abcdef.toml").write_text(
+        'schema_version=1\nsignature="fedcba9876543210"\nprovider="agy"\nsupported_efforts=[]\n'
+    )
+    assert load_active_shims(tmp_path) == ()
+
+
+def test_rate_limit_text_in_worker_output_is_not_a_cooldown() -> None:
+    diag = classify_worker_failure(
+        provider="codex",
+        model="gpt-6.2-sol",
+        mode="review",
+        exit_code=1,
+        timed_out=False,
+        spawn_error=None,
+        stdout_text="HTTP 429 Too Many Requests",
+        stderr_text="test failed at line 429",
+    )
+    assert diag is not None
+    assert diag.failure_class is not FailureClass.RATE_LIMIT_429

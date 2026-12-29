@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from legion.config import AdapterConfig
 from legion.domain.errors import InvalidInputError, LegionError
 from legion.exec.runner import ExecRunResult, _reap_process_group
 from legion.worker.adapters import (
@@ -22,6 +23,7 @@ from legion.worker.adapters import (
     build_worker_command,
     build_worker_prompt,
 )
+from legion.worker.capabilities import ShimOverlay, get_capabilities, resolve_effective_effort
 from legion.worker.usage import WorkerUsage, parse_worker_output
 from legion.worktree import WorktreeCheckResult, check_worktree, create_worktree_job
 from legion.worktree.guard import _head, _revision
@@ -121,7 +123,9 @@ def run_worker(
     model: str | None = None,
     effort: str | None = None,
     gate_cmd: str | None = None,
-    max_turns: int = 15,
+    max_turns: int | None = None,
+    adapter: AdapterConfig | None = None,
+    shims: tuple[ShimOverlay, ...] = (),
     timeout_sec: float | None = None,
     allow_symlinks: bool = False,
     allow_submodules: bool = False,
@@ -136,6 +140,11 @@ def run_worker(
         raise InvalidInputError("Nested worker execution refused")
     if timeout_sec is not None and (not math.isfinite(timeout_sec) or timeout_sec <= 0):
         raise InvalidInputError("timeout_sec must be positive and finite")
+    adapter = adapter or AdapterConfig(name=provider)
+    caps = get_capabilities(provider, model, mode, shims=shims)
+    if max_turns is None:
+        max_turns = caps.default_max_turns or adapter.default_max_turns
+    effort, _ = resolve_effective_effort(provider, model, mode, effort, shims=shims)
     if max_turns < 1:
         raise InvalidInputError("max_turns must be at least 1")
     prompt = build_worker_prompt(
@@ -144,6 +153,7 @@ def run_worker(
         owned_paths=owned_paths,
         locked_test_paths=locked_test_paths,
         provider=provider,
+        prompt_guards=caps.prompt_guards,
     )
     if job_id is None:
         job_id = uuid.uuid4().hex
@@ -164,9 +174,10 @@ def run_worker(
         max_turns=max_turns,
         timeout_sec=timeout_sec,
     )
-    executable = shutil.which(spec.argv[0])
+    target = adapter.executable or spec.argv[0]
+    executable = shutil.which(target)
     if executable is None:
-        raise InvalidInputError(f"Worker executable not found on PATH: {spec.argv[0]}")
+        raise InvalidInputError(f"Worker executable not found on PATH: {target}")
     # Pin the validated binary across the cwd change and prevent fallback to another PATH entry.
     executable = str(Path(executable).absolute())
 

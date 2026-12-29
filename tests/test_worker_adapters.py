@@ -187,6 +187,21 @@ def _git(repo: Path, *args: str) -> str:
 def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     for marker in ("LEGION_WORKER_ACTIVE", "GEMINI_CODEX_WORKER", "LEGION_AGY_WORKER"):
         monkeypatch.delenv(marker, raising=False)
+    config = tmp_path / "config.toml"
+    config.write_text("""[approvals]
+providers=["google","openai","prime-intellect","anthropic"]
+models=["gemini-4-helium","gpt-6.2-sol","intellect-4","claude-sonnet-5.6"]
+[adapters.agy]
+default_model="gemini-4-helium"
+[adapters.codex]
+default_model="gpt-6.2-sol"
+[adapters.prime]
+default_model="intellect-4"
+[adapters.claude]
+enabled=true
+default_model="claude-sonnet-5.6"
+""")
+    monkeypatch.setenv("LEGION_CONFIG", str(config))
     root = tmp_path / "repo"
     root.mkdir()
     _git(root, "init", "-q")
@@ -229,6 +244,7 @@ def _cli(repo: Path, provider: str, mode: str = "implement") -> list[str]:
         str(repo.parent / "state"),
         "--json",
     ]
+    args.extend(["--author-model", "intellect-4", "--no-shell-required"])
     if mode == "implement":
         args.extend(["--owned", "owned.py", "--locked-test", "locked.py"])
     return args
@@ -517,6 +533,14 @@ def test_parse_worker_output_schemas() -> None:
 
 def test_worker_run_with_dispatch_records_tokens(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
     state = repo.parent / "state"
+    shims = repo.parent / "shims.d"
+    shims.mkdir()
+    (shims / "0123456789abcdef.toml").write_text("""schema_version = 1
+signature = "0123456789abcdef"
+provider="prime"
+model="intellect-4"
+default_max_turns=19
+""")
     # Route a nonsensitive implementation task -> PRIME dispatch
     rc = main(
         [
@@ -546,6 +570,7 @@ def test_worker_run_with_dispatch_records_tokens(repo: Path, capsys: pytest.Capt
         "prime-agent",
         """
 import json
+assert sys.argv[sys.argv.index("--autonomous-max-turns")+1]=="19"
 Path("owned.py").write_text("value = 99\\n")
 print(json.dumps({
     "type": "turn_end",
@@ -713,3 +738,50 @@ def test_routing_never_resolves_to_anthropic() -> None:
 
     with pytest.raises(InvalidInputError, match="does not select anthropic"):
         LegionConfig().resolve_model(Provider.ANTHROPIC, TaskKind.IMPLEMENTATION, AssuranceTier.STANDARD)
+
+
+@pytest.mark.parametrize(
+    ("args", "reason"), [(["--model", "gpt-6.2-sol"], "MANDATORY_PROHIBITION"), ([], "MODEL_UNRESOLVED")]
+)
+def test_legacy_worker_fails_before_spawn(
+    repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+    reason: str,
+) -> None:
+    config = repo.parent / "legacy.toml"
+    config.write_text('[mandatory]\nprohibitions=["gpt-6.2-sol"]\n')
+    monkeypatch.setattr(
+        sys.modules["legion.cli.main"], "run_worker", lambda **kw: pytest.fail("unexpected spawn")
+    )
+    assert main([*_cli(repo, "codex", "review"), "--config", str(config), *args]) == EXIT_INVALID_INPUT
+    captured = capsys.readouterr()
+    assert reason in captured.out + captured.err
+
+
+def test_configured_worker_binary_and_shim(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    config = repo.parent / "config.toml"
+    with config.open("a") as stream:
+        stream.write(f'executable = "{repo.parent / "custom-claude"}"\ndefault_max_turns = 17\n')
+    shims = repo.parent / "shims.d"
+    shims.mkdir()
+    (shims / "0123456789abcdef.toml").write_text("""schema_version = 1
+signature = "0123456789abcdef"
+provider="claude"
+mode="review"
+supported_efforts=[]
+prompt_guards=["Read only tracked files."]
+default_max_turns=23
+""")
+    _fake(
+        repo,
+        "custom-claude",
+        """assert "Read only tracked files." in sys.stdin.read()
+assert "--effort" not in sys.argv
+assert sys.argv[sys.argv.index("--max-turns")+1]=="23"
+print("ok")
+""",
+    )
+    assert main([*_cli(repo, "claude", "review"), "--effort", "high"]) == EXIT_OK
+    assert json.loads(capsys.readouterr().out)["exit_code"] == 0

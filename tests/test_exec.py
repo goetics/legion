@@ -7,6 +7,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ from typing import Any
 import pytest
 
 from legion.cli.main import main
-from legion.config import LegionConfig, load_config
+from legion.config import ApprovalsConfig, LegionConfig, load_config
 from legion.domain.errors import EXIT_EXEC_FAILED, EXIT_INVALID_INPUT, EXIT_OK, ExecPolicyError
 from legion.domain.models import (
     DispatchState,
@@ -75,6 +76,19 @@ def _make_service(tmp_path: Path, *, allow_python: bool = True, kill_grace_sec: 
         Provider.LOCAL: (_py_basename(),) if allow_python else (),
     }
     cfg = LegionConfig(
+        approvals=ApprovalsConfig(
+            providers=("google", "openai", "prime-intellect", "local"),
+            models=(
+                "gemini-4-helium",
+                "gemini-4-carbon",
+                "gpt-6.2-sol",
+                "gpt-6.3-astra",
+                "intellect-4",
+                "qwen4-35b-a3b",
+            ),
+            explicit=True,
+        ),
+        adapters={k: replace(a, executable=sys.executable) for k, a in LegionConfig().adapters.items()},
         exec_allowed_binaries=allowed,
         exec_kill_grace_sec=kill_grace_sec,
     )
@@ -97,6 +111,15 @@ def _write_test_config(path: Path) -> None:
     py_name = _py_basename()
     path.write_text(
         f"""
+[approvals]
+providers=["google","openai","prime-intellect","local"]
+models=["gemini-4-helium","gemini-4-carbon","gpt-6.2-sol","gpt-6.3-astra","intellect-4","qwen4-35b-a3b"]
+[adapters.codex]
+executable = "{sys.executable}"
+[adapters.agy]
+executable = "{sys.executable}"
+[adapters.prime]
+executable = "{sys.executable}"
 [exec]
 heartbeat_fraction = 0.3
 kill_grace_sec = 0.2
@@ -525,3 +548,82 @@ def test_exec_passthrough_flag_isolation_and_log_file(
     # Because --json was AFTER --, legion must emit text output (not JSON).
     assert text_out.startswith(f"Exec {dispatch_id}:")
     assert "ARGS: --json --help" in log_file.read_text(encoding="utf-8")
+
+
+def test_revocation_and_executable_rejection_leave_dispatch_pending(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    svc = _make_service(tmp_path)
+    decision = svc.route(RouteRequest("c", "t", "a", TaskKind.IMPLEMENTATION, Sensitivity.NONSENSITIVE))
+    dispatch = decision.dispatch_id
+    assert dispatch
+    monkeypatch.setattr("legion.service.run_subprocess", lambda *a, **kw: pytest.fail("unexpected spawn"))
+    revoked = LegionService(
+        config=replace(svc._config, approvals=ApprovalsConfig(explicit=True)), state_dir=tmp_path
+    )
+    with pytest.raises(ExecPolicyError, match="PROVIDER_UNAPPROVED"):
+        revoked.exec_dispatch(dispatch_id=dispatch, cmd=[sys.executable])
+    other = tmp_path / _py_basename()
+    other.write_text("#!/bin/sh\nexit 1\n")
+    other.chmod(0o700)
+    with pytest.raises(ExecPolicyError, match="executable"):
+        svc.exec_dispatch(dispatch_id=dispatch, cmd=[str(other)])
+    assert svc.get_dispatch(dispatch_id=dispatch).state is DispatchState.PENDING
+
+
+def test_live_profile_and_persisted_provenance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from legion.domain.models import AssuranceTier
+
+    svc = _make_service(tmp_path)
+    profile = replace(svc._config.get_profile(), name="audit")
+    svc._config.profiles["audit"] = profile
+    decision = svc.route(
+        RouteRequest(
+            "c",
+            "t",
+            "a",
+            TaskKind.CODE_REVIEW,
+            Sensitivity.IN_HOUSE,
+            AssuranceTier.HIGH_ASSURANCE,
+            author_provider=Provider.GOOGLE,
+            author_model="gemini-4-carbon",
+            profile="audit",
+        )
+    )
+    assert decision.dispatch_id
+    record = svc.get_dispatch(dispatch_id=decision.dispatch_id)
+    assert (record.profile, record.profile_fingerprint, record.sensitivity, record.assurance_tier) == (
+        "audit",
+        profile.fingerprint(),
+        "in_house",
+        AssuranceTier.HIGH_ASSURANCE.value,
+    )
+    assert (record.author_provider, record.author_model) == ("google", "gemini-4-carbon")
+    narrowed = replace(profile, restrictions=replace(profile.restrictions, allowed_models=()))
+    config = replace(svc._config, profiles={**svc._config.profiles, "audit": narrowed})
+    live = LegionService(config=config, state_dir=tmp_path)
+    monkeypatch.setattr("legion.service.run_worker", lambda **kw: pytest.fail("unexpected spawn"))
+    with pytest.raises(ExecPolicyError, match="PROFILE_MODEL_RESTRICTED"):
+        live.run_worker_dispatch(
+            dispatch_id=decision.dispatch_id,
+            provider="codex",
+            mode="review",
+            repo_root=tmp_path,
+            task="review",
+        )
+    assert live.get_dispatch(dispatch_id=decision.dispatch_id).state is DispatchState.PENDING
+
+
+def test_telemetry_failure_after_finish(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    svc = _make_service(tmp_path)
+    decision = svc.route(RouteRequest("c", "t", "a", TaskKind.IMPLEMENTATION, Sensitivity.NONSENSITIVE))
+
+    def fail(_: bytes) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(svc._logger, "append_attempt_bytes", fail)
+    with pytest.raises(OSError, match="disk full"):
+        svc.exec_dispatch(
+            dispatch_id=decision.dispatch_id, cmd=[sys.executable, "-c", "pass"], on_zero="accept"
+        )
+    assert svc.get_dispatch(dispatch_id=decision.dispatch_id).state is DispatchState.COMPLETED

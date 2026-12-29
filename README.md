@@ -42,6 +42,22 @@ Google uses `GEMINI_API_KEY` or `GOOGLE_API_KEY`. OpenRouter uses `LEGION_OPENRO
 uv tool install -e .
 ```
 
+Routing and direct workers require explicit provider and model approvals. For example, to allow a Codex implementation, put this in `~/.config/legion/config.toml` and enable the adapter if disabled.
+
+```toml
+[approvals]
+providers = ["openai"]
+models = ["gpt-6.2-sol"]
+
+[adapters.codex]
+enabled = true
+default_model = "gpt-6.2-sol"
+```
+
+Direct workers need `--model` or an adapter default. Reviews need the author's model or, when routing, an author dispatch ID. Use `--no-shell-required` only for tasks that can run without a shell. Dispatches created before policy context was stored must be routed again with a new attempt ID.
+
+`route --explain` checks live eligibility and may refresh quota data. It acquires no lease or dispatch. Among eligible metered adapters, profile preferences rank listed adapters first. Tight budgets favor the largest projected weekly balance before pace scoring. Variant fallback stays within the target variant unless the profile permits a lower one for that tier.
+
 ## CLI Loop
 
 ```bash
@@ -54,7 +70,7 @@ legion route --campaign-id my-camp --task-id slice-01 --attempt-id a1 \
 
 # 2b. Optional: execute an external worker CLI through Legion (enforces harness binary,
 #     auto-renews lease, reaps process group on timeout/signal, and records duration)
-legion exec --dispatch-id <dispatch_id> --json -- prime-agent ...
+legion exec --dispatch-id <dispatch_id> --json -- codex exec --model gpt-6.2-sol ...
 
 # Optional: extend a long-running lease or cancel an aborted dispatch
 legion lease renew  --lease-id <lease_id> --extend-sec 1800 --json
@@ -65,8 +81,8 @@ legion lease cancel --lease-id <lease_id> --reason "aborted" --json
 legion record --event attempt --dispatch-id <dispatch_id> --outcome ACCEPTED --json
 
 legion record --event task --campaign-id my-camp --task-id slice-01 \
-  --kind IMPLEMENTATION --status COMPLETED --final-provider google \
-  --final-model google/gemini-4-helium --json
+  --kind IMPLEMENTATION --status COMPLETED --final-provider openai \
+  --final-model openai/gpt-6.2-sol --json
 
 # 4. Query first-pass acceptance, correction cycles vs. stalls, and weekly reserve burn
 legion report --since 14d --json
@@ -74,10 +90,11 @@ legion report --since 14d --json
 
 ### Claude workers
 
-`legion worker run --provider claude` runs one Claude Code job and saves its token use to `usage.json` in the job directory:
+`legion worker run --provider claude` requires an enabled Claude adapter and approvals for Anthropic and the chosen model. It runs one Claude Code job and saves its token use to `usage.json` in the job directory:
 
 ```bash
-legion worker run --provider claude --mode review --repo . --task-file task.md --json
+legion worker run --provider claude --mode review --repo . --task-file task.md \
+  --model claude-sonnet-5.6 --author-model gpt-6.2-sol --json
 ```
 
 - **Isolation:** implement jobs run Bash inside Claude Code's sandbox and refuse to start without it. Review jobs only get tools that read. Both skip the user's and the project's Claude customizations, including `CLAUDE.md`, so put any rules the worker needs in the task.
