@@ -54,6 +54,7 @@ def compute_request_fingerprint(
             "profile_fingerprint": request.profile_fingerprint,
             "author_model": request.author_model,
             "requires_shell": request.requires_shell,
+            "egress_scope": sorted(request.egress_scope),
             "author_provider": request.author_provider.value if request.author_provider else None,
             "est_tokens": est_tokens,
             "req_5h_bps": req_5h_bps,
@@ -123,6 +124,7 @@ CREATE TABLE IF NOT EXISTS dispatches (
     cmd_basename TEXT,
     sensitivity TEXT, assurance_tier TEXT, profile TEXT, profile_fingerprint TEXT,
     author_model TEXT, author_provider TEXT, requires_shell INTEGER,
+    egress_scope TEXT, egress_auth_id TEXT, heartbeat_at_utc TEXT,
     request_fingerprint TEXT NOT NULL DEFAULT '',
     input_tokens INTEGER,
     cached_input_tokens INTEGER,
@@ -143,7 +145,25 @@ CREATE TABLE IF NOT EXISTS provider_cooldowns (
     hit_count INTEGER NOT NULL DEFAULT 1,
     PRIMARY KEY (provider, model)
 );
+
+CREATE TABLE IF NOT EXISTS campaigns (
+    campaign_id TEXT PRIMARY KEY,
+    sensitivity TEXT NOT NULL,
+    created_at_utc TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL,
+    last_auth_id TEXT
+);
 """
+
+_SENSITIVITY_RANK: dict[str, int] = {"nonsensitive": 0, "in_house": 1, "local_only": 2}
+
+
+def stricter_sensitivity(*values: str | None) -> str | None:
+    """Return the most restrictive sensitivity tier among the provided values."""
+    known = [v for v in values if v is not None]
+    if not known:
+        return None
+    return max(known, key=lambda v: _SENSITIVITY_RANK.get(v, 2))
 
 
 @dataclass(frozen=True)
@@ -247,8 +267,8 @@ def _insert_dispatch(
             kind, provider, model, harness_alias, role, effort,
             state, created_at_utc, request_fingerprint,
             sensitivity, assurance_tier, profile, profile_fingerprint,
-            author_model, author_provider, requires_shell
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            author_model, author_provider, requires_shell, egress_scope
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             dispatch_id,
@@ -272,6 +292,7 @@ def _insert_dispatch(
             request.author_model,
             request.author_provider.value if request.author_provider else None,
             request.requires_shell,
+            json.dumps(sorted(request.egress_scope)) if request.egress_scope else None,
         ),
     )
 
@@ -296,6 +317,9 @@ class CoordStore:
                     ("author_model", "TEXT"),
                     ("author_provider", "TEXT"),
                     ("requires_shell", "INTEGER"),
+                    ("egress_scope", "TEXT"),
+                    ("egress_auth_id", "TEXT"),
+                    ("heartbeat_at_utc", "TEXT"),
                     ("input_tokens", "INTEGER"),
                     ("cached_input_tokens", "INTEGER"),
                     ("output_tokens", "INTEGER"),
@@ -866,7 +890,22 @@ class CoordStore:
         return result
 
     def _row_to_dispatch(self, row: sqlite3.Row) -> DispatchRecord:
+        keys = set(row.keys())
+        raw_scope = row["egress_scope"] if "egress_scope" in keys else None
+        scope: tuple[str, ...] = ()
+        if raw_scope:
+            try:
+                parsed = json.loads(raw_scope)
+            except json.JSONDecodeError as exc:
+                raise StorageError(f"Corrupt egress_scope on dispatch {row['dispatch_id']!r}") from exc
+            if not isinstance(parsed, list) or not all(isinstance(x, str) for x in parsed):
+                raise StorageError(f"Corrupt egress_scope on dispatch {row['dispatch_id']!r}")
+            scope = tuple(parsed)
+        hb_raw = row["heartbeat_at_utc"] if "heartbeat_at_utc" in keys else None
         return DispatchRecord(
+            egress_scope=scope,
+            egress_auth_id=(row["egress_auth_id"] if "egress_auth_id" in keys else None),
+            heartbeat_at_utc=parse_utc(hb_raw) if hb_raw else None,
             sensitivity=row["sensitivity"],
             assurance_tier=row["assurance_tier"],
             profile=row["profile"],
@@ -910,15 +949,13 @@ class CoordStore:
         clock: Clock,
     ) -> tuple[str | None, bool]:
         """Persist or idempotently replay a dispatch row for non-metered (PRIME / LOCAL) routes."""
-        if request.dry_run:
-            return None, False
         fingerprint = compute_request_fingerprint(
             request,
             est_tokens=0,
             req_5h_bps=0,
             req_wk_bps=0,
         )
-        with self._write_tx() as conn:
+        with self._write_tx(dry_run=request.dry_run) as conn:
             existing = conn.execute(
                 """
                 SELECT * FROM dispatches
@@ -930,7 +967,8 @@ class CoordStore:
                 disp = self._row_to_dispatch(existing)
                 stored_fp = str(existing["request_fingerprint"])
                 if (
-                    disp.state in {DispatchState.PENDING, DispatchState.RUNNING, DispatchState.COMPLETED}
+                    disp.provider is resolution.provider
+                    and disp.state in {DispatchState.PENDING, DispatchState.RUNNING, DispatchState.COMPLETED}
                     and stored_fp == fingerprint
                 ):
                     return disp.dispatch_id, True
@@ -939,6 +977,9 @@ class CoordStore:
                     f"({request.campaign_id}, {request.task_id}, {request.attempt_id}): "
                     f"existing state={disp.state.value}"
                 )
+            # Replay conflicts are validated identically for dry runs; only insertion is skipped.
+            if request.dry_run:
+                return None, False
 
             dispatch_id = f"disp_{uuid.uuid4().hex[:16]}"
             now_str = format_utc(clock.now_utc())
@@ -1028,10 +1069,16 @@ class CoordStore:
             conn.execute(
                 """
                 UPDATE dispatches
-                SET state = ?, started_at_utc = ?, cmd_basename = ?
+                SET state = ?, started_at_utc = ?, heartbeat_at_utc = ?, cmd_basename = ?
                 WHERE dispatch_id = ?
                 """,
-                (DispatchState.RUNNING.value, format_utc(now_utc), cmd_basename, disp.dispatch_id),
+                (
+                    DispatchState.RUNNING.value,
+                    format_utc(now_utc),
+                    format_utc(now_utc),
+                    cmd_basename,
+                    disp.dispatch_id,
+                ),
             )
             updated_row = conn.execute(
                 "SELECT * FROM dispatches WHERE dispatch_id = ?",
@@ -1094,15 +1141,54 @@ class CoordStore:
         resolution: ModelResolution,
         max_concurrent_sessions: int,
         clock: Clock,
-        stale_dispatch_sec: int = 3600,
+        stale_pending_sec: int = 3600,
+        stale_running_sec: int = 900,
     ) -> tuple[str | None, bool, str | None]:
-        """Atomically check replay, cooldown, active capacity (expiring abandoned rows), and admit PRIME."""
+        """Atomically validate replay, expire abandoned reservations, check cooldown/capacity, and admit PRIME.
+
+        Unclaimed PENDING reservations expire after ``stale_pending_sec``. RUNNING workers expire only
+        when their heartbeat (or claim time) is older than ``stale_running_sec``, so a live worker that
+        keeps heartbeating retains its slot regardless of total runtime.
+        """
         now_utc = clock.now_utc()
         fingerprint = compute_request_fingerprint(request, est_tokens=0, req_5h_bps=0, req_wk_bps=0)
-        cutoff = format_utc(now_utc - timedelta(seconds=max(60, stale_dispatch_sec)))
+        pending_cutoff = format_utc(now_utc - timedelta(seconds=max(60, stale_pending_sec)))
+        running_cutoff = format_utc(now_utc - timedelta(seconds=max(60, stale_running_sec)))
 
         with self._write_tx(dry_run=request.dry_run) as conn:
-            # 1. Replay check FIRST so saturated capacity never breaks idempotent replay.
+            # 1. Expire abandoned reservations and silent workers before any decision.
+            conn.execute(
+                """
+                UPDATE dispatches
+                SET state = ?, finished_at_utc = ?
+                WHERE provider = ? AND (
+                    (state = ? AND created_at_utc < ?)
+                    OR (state = ? AND COALESCE(heartbeat_at_utc, started_at_utc, created_at_utc) < ?)
+                )
+                """,
+                (
+                    DispatchState.TIMED_OUT.value,
+                    format_utc(now_utc),
+                    Provider.PRIME.value,
+                    DispatchState.PENDING.value,
+                    pending_cutoff,
+                    DispatchState.RUNNING.value,
+                    running_cutoff,
+                ),
+            )
+
+            cd_row = conn.execute(
+                "SELECT * FROM provider_cooldowns WHERE provider = ? ORDER BY cooldown_until_utc DESC LIMIT 1",
+                ("prime-intellect",),
+            ).fetchone()
+            cooldown_warn: str | None = None
+            if cd_row is not None:
+                until = parse_utc(str(cd_row["cooldown_until_utc"]))
+                if now_utc < until:
+                    rem = round((until - now_utc).total_seconds(), 1)
+                    cooldown_warn = f"PRIME_RATE_LIMITED: cooling down for {rem}s"
+
+            # 2. Replay validation: state, fingerprint, expiry, and cooldown must all permit reuse.
             existing = conn.execute(
                 """
                 SELECT * FROM dispatches
@@ -1111,45 +1197,25 @@ class CoordStore:
                 (request.campaign_id, request.task_id, request.attempt_id),
             ).fetchone()
             if existing is not None:
-                if (
-                    existing["provider"] == resolution.provider.value
-                    and existing["request_fingerprint"] == fingerprint
-                ):
-                    return str(existing["dispatch_id"]), True, None
-                raise InvalidInputError(
-                    "Attempt already routed with different parameters "
-                    f"({request.campaign_id}/{request.task_id}/{request.attempt_id})"
-                )
+                disp = self._row_to_dispatch(existing)
+                if disp.provider is not resolution.provider or existing["request_fingerprint"] != fingerprint:
+                    raise InvalidInputError(
+                        "Attempt already routed with different parameters "
+                        f"({request.campaign_id}/{request.task_id}/{request.attempt_id})"
+                    )
+                if disp.state in {DispatchState.TIMED_OUT, DispatchState.FAILED, DispatchState.CANCELLED}:
+                    raise InvalidInputError(
+                        f"Terminal dispatch replay for ({request.campaign_id}/{request.task_id}/"
+                        f"{request.attempt_id}): existing state={disp.state.value}; use a new attempt_id"
+                    )
+                if disp.state is DispatchState.PENDING and cooldown_warn is not None:
+                    # Unclaimed reservation cannot execute while cooling down; never report it as selected.
+                    return None, False, cooldown_warn
+                return disp.dispatch_id, True, None
 
-            # 2. Expire abandoned PENDING/RUNNING PRIME dispatches older than stale_dispatch_sec.
-            conn.execute(
-                """
-                UPDATE dispatches
-                SET state = ?, finished_at_utc = ?
-                WHERE provider = ? AND state IN (?, ?) AND created_at_utc < ?
-                """,
-                (
-                    DispatchState.TIMED_OUT.value,
-                    format_utc(now_utc),
-                    Provider.PRIME.value,
-                    DispatchState.PENDING.value,
-                    DispatchState.RUNNING.value,
-                    cutoff,
-                ),
-            )
+            if cooldown_warn is not None:
+                return None, False, f"{cooldown_warn}; falling back"
 
-            # 3. Check active cooldown inside the same transaction.
-            cd_row = conn.execute(
-                "SELECT * FROM provider_cooldowns WHERE provider = ? ORDER BY cooldown_until_utc DESC LIMIT 1",
-                ("prime-intellect",),
-            ).fetchone()
-            if cd_row is not None:
-                until = parse_utc(str(cd_row["cooldown_until_utc"]))
-                if now_utc < until:
-                    rem = round((until - now_utc).total_seconds(), 1)
-                    return None, False, f"PRIME_RATE_LIMITED: cooling down for {rem}s; falling back"
-
-            # 4. Check concurrency cap inside the same transaction.
             cnt_row = conn.execute(
                 "SELECT COUNT(*) AS cnt FROM dispatches WHERE provider = ? AND state IN (?, ?)",
                 (Provider.PRIME.value, DispatchState.PENDING.value, DispatchState.RUNNING.value),
@@ -1168,6 +1234,99 @@ class CoordStore:
             dispatch_id = f"disp_{uuid.uuid4().hex[:16]}"
             _insert_dispatch(conn, dispatch_id, None, request, resolution, format_utc(now_utc), fingerprint)
             return dispatch_id, False, None
+
+    def find_attempt_dispatch(
+        self, *, campaign_id: str, task_id: str, attempt_id: str
+    ) -> DispatchRecord | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM dispatches WHERE campaign_id = ? AND task_id = ? AND attempt_id = ?",
+                (campaign_id, task_id, attempt_id),
+            ).fetchone()
+        return self._row_to_dispatch(row) if row is not None else None
+
+    def heartbeat_dispatch(self, dispatch_id: str, *, now_utc: datetime) -> None:
+        with self._write_tx() as conn:
+            conn.execute(
+                "UPDATE dispatches SET heartbeat_at_utc = ? WHERE dispatch_id = ? AND state = ?",
+                (format_utc(now_utc), dispatch_id, DispatchState.RUNNING.value),
+            )
+
+    def set_dispatch_egress_auth(self, dispatch_id: str, auth_id: str) -> None:
+        with self._write_tx() as conn:
+            conn.execute(
+                "UPDATE dispatches SET egress_auth_id = ? WHERE dispatch_id = ?",
+                (auth_id, dispatch_id),
+            )
+
+    def get_campaign_sensitivity(self, campaign_id: str) -> str | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT sensitivity FROM campaigns WHERE campaign_id = ?", (campaign_id,)
+            ).fetchone()
+        return str(row["sensitivity"]) if row is not None else None
+
+    def check_and_bind_campaign_sensitivity(
+        self,
+        *,
+        campaign_id: str,
+        requested: str,
+        now_utc: datetime,
+        dry_run: bool = False,
+    ) -> str:
+        """Bind a campaign's authoritative sensitivity on first use and reject unauthorized downgrades.
+
+        Returns the authoritative stored sensitivity. Requests at the same or a stricter tier are
+        accepted without modifying the stored value; looser requests raise ExecPolicyError.
+        """
+        if requested not in _SENSITIVITY_RANK:
+            raise InvalidInputError(f"Invalid sensitivity tier: {requested!r}")
+        with self._write_tx(dry_run=dry_run) as conn:
+            row = conn.execute(
+                "SELECT sensitivity FROM campaigns WHERE campaign_id = ?", (campaign_id,)
+            ).fetchone()
+            if row is None:
+                now_str = format_utc(now_utc)
+                conn.execute(
+                    """
+                    INSERT INTO campaigns (campaign_id, sensitivity, created_at_utc, updated_at_utc)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (campaign_id, requested, now_str, now_str),
+                )
+                return requested
+            stored = str(row["sensitivity"])
+            if _SENSITIVITY_RANK[requested] < _SENSITIVITY_RANK.get(stored, 2):
+                raise ExecPolicyError(
+                    f"Campaign {campaign_id!r} is classified {stored!r}; routing it as {requested!r} "
+                    "requires `legion sensitivity reclassify` with human confirmation",
+                    error_code="SENSITIVITY_DOWNGRADE_UNAUTHORIZED",
+                )
+            return stored
+
+    def set_campaign_sensitivity(
+        self,
+        *,
+        campaign_id: str,
+        sensitivity: str,
+        auth_id: str | None,
+        now_utc: datetime,
+    ) -> None:
+        if sensitivity not in _SENSITIVITY_RANK:
+            raise InvalidInputError(f"Invalid sensitivity tier: {sensitivity!r}")
+        now_str = format_utc(now_utc)
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO campaigns (campaign_id, sensitivity, created_at_utc, updated_at_utc, last_auth_id)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(campaign_id) DO UPDATE SET
+                    sensitivity = excluded.sensitivity,
+                    updated_at_utc = excluded.updated_at_utc,
+                    last_auth_id = excluded.last_auth_id
+                """,
+                (campaign_id, sensitivity, now_str, now_str, auth_id),
+            )
 
     def record_provider_cooldown(
         self,

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import builtins
 import json
-from datetime import UTC, datetime
+import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -11,6 +13,7 @@ import pytest
 from legion.authorization import (
     authorize_exceptional_egress,
     reclassify_sensitivity,
+    revoke_egress_authorization,
     verify_egress_authorization,
 )
 from legion.cli.main import main
@@ -24,8 +27,8 @@ from legion.config import (
     ProfileRestrictions,
     load_config,
 )
-from legion.domain.errors import ConfigError, InvalidInputError
-from legion.domain.models import AssuranceTier, Provider, RouteRequest, Sensitivity, TaskKind
+from legion.domain.errors import ConfigError, ExecPolicyError, InvalidInputError
+from legion.domain.models import AssuranceTier, DispatchState, Provider, RouteRequest, Sensitivity, TaskKind
 from legion.domain.taxonomy import (
     DeploymentSpec,
     ReviewDisposition,
@@ -332,13 +335,35 @@ def test_fresh_zero_approval_install_reinstall_preservation_and_doctor(tmp_path:
     assert doc["approved_provider_count"] == 0
 
 
+def _mock_interactive_tty(
+    monkeypatch: pytest.MonkeyPatch,
+    phrase: str,
+) -> None:
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: True)
+    monkeypatch.setattr(builtins, "input", lambda _prompt="": phrase)
+
+
 def test_sensitivity_reclassification_and_scoped_egress_ceremony(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target_file = tmp_path / "doc.txt"
     target_file.write_text("reviewed content\n", encoding="utf-8")
 
-    # Autonomous worker cannot self-authorize.
+    # Non-TTY caller is refused.
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    with pytest.raises(InvalidInputError, match="interactive TTY"):
+        reclassify_sensitivity(
+            state_dir=tmp_path,
+            campaign_id="c1",
+            previous=Sensitivity.IN_HOUSE,
+            target=Sensitivity.NONSENSITIVE,
+            reason="non-tty attempt",
+            scope_paths=[target_file],
+        )
+
+    # Autonomous worker cannot self-authorize even with a TTY.
+    _mock_interactive_tty(monkeypatch, "RECLASSIFY c1 TO nonsensitive")
     monkeypatch.setenv("LEGION_WORKER_ACTIVE", "1")
     with pytest.raises(InvalidInputError, match="Autonomous workers"):
         reclassify_sensitivity(
@@ -348,9 +373,19 @@ def test_sensitivity_reclassification_and_scoped_egress_ceremony(
             target=Sensitivity.NONSENSITIVE,
             reason="agent claim",
             scope_paths=[target_file],
-            confirm_reader=lambda _s, phrase: phrase,
         )
     monkeypatch.delenv("LEGION_WORKER_ACTIVE")
+
+    # Downgrade without --scope is refused.
+    with pytest.raises(InvalidInputError, match="explicit reviewed --scope"):
+        reclassify_sensitivity(
+            state_dir=tmp_path,
+            campaign_id="c1",
+            previous=Sensitivity.IN_HOUSE,
+            target=Sensitivity.NONSENSITIVE,
+            reason="no scope",
+            scope_paths=[],
+        )
 
     rec = reclassify_sensitivity(
         state_dir=tmp_path,
@@ -359,10 +394,10 @@ def test_sensitivity_reclassification_and_scoped_egress_ceremony(
         target=Sensitivity.NONSENSITIVE,
         reason="public doc",
         scope_paths=[target_file],
-        confirm_reader=lambda _s, phrase: phrase,
     )
     assert rec.new_sensitivity is Sensitivity.NONSENSITIVE
 
+    _mock_interactive_tty(monkeypatch, "AUTHORIZE EGRESS t1 TO prime-direct")
     egress = authorize_exceptional_egress(
         state_dir=tmp_path,
         task_id="t1",
@@ -372,7 +407,6 @@ def test_sensitivity_reclassification_and_scoped_egress_ceremony(
         scope_paths=[target_file],
         reason="reviewed",
         ttl_sec=600,
-        confirm_reader=lambda _s, phrase: phrase,
     )
     assert (
         verify_egress_authorization(
@@ -529,9 +563,11 @@ def test_review_regressions_live_policy_roundtrip_revocation_and_narrowing(
         },
     )
     svc = LegionService(config=zero_cfg, state_dir=tmp_path / "zero_state")
-    d_local = svc.route(RouteRequest("c1", "t1", "a1", TaskKind.IMPLEMENTATION, Sensitivity.LOCAL_ONLY))
+    d_local = svc.route(RouteRequest("c1-local", "t1", "a1", TaskKind.IMPLEMENTATION, Sensitivity.LOCAL_ONLY))
     assert d_local.decision == "NO_ELIGIBLE_PROVIDER"
-    d_cloud = svc.route(RouteRequest("c1", "t2", "a1", TaskKind.IMPLEMENTATION, Sensitivity.NONSENSITIVE))
+    d_cloud = svc.route(
+        RouteRequest("c1-cloud", "t2", "a1", TaskKind.IMPLEMENTATION, Sensitivity.NONSENSITIVE)
+    )
     assert d_cloud.decision == "NO_ELIGIBLE_PROVIDER"
 
     # H1: raw_model=None fails closed.
@@ -597,6 +633,7 @@ def test_review_regressions_live_policy_roundtrip_revocation_and_narrowing(
     scope_dir = tmp_path / "scope_dir"
     scope_dir.mkdir()
     (scope_dir / "x.txt").write_text("v1\n", encoding="utf-8")
+    _mock_interactive_tty(monkeypatch, "AUTHORIZE EGRESS t_rev TO dep1")
     eg = authorize_exceptional_egress(
         state_dir=tmp_path,
         task_id="t_rev",
@@ -606,7 +643,6 @@ def test_review_regressions_live_policy_roundtrip_revocation_and_narrowing(
         scope_paths=[scope_dir],
         reason="ok",
         ttl_sec=600,
-        confirm_reader=lambda _s, p: p,
     )
     assert (
         verify_egress_authorization(
@@ -630,10 +666,8 @@ def test_review_regressions_live_policy_roundtrip_revocation_and_narrowing(
         )
         is None
     )
-    # Appending revocation after grant invalidates it.
-    audit_file = tmp_path / "telemetry" / "authorizations.jsonl"
-    with audit_file.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps({"event": "egress_revocation", "auth_id": eg.auth_id}) + "\n")
+    # Revoking via API invalidates verification immediately.
+    revoke_egress_authorization(state_dir=tmp_path, auth_id=eg.auth_id, reason="no longer needed")
     assert (
         verify_egress_authorization(
             state_dir=tmp_path, task_id="t_rev", deployment_id="dep1", scope_paths=[scope_dir]
@@ -711,3 +745,235 @@ def test_rate_limit_text_in_worker_output_is_not_a_cooldown() -> None:
     )
     assert diag is not None
     assert diag.failure_class is not FailureClass.RATE_LIMIT_429
+
+
+def test_campaign_sensitivity_binding_downgrade_rejection_and_reclassify_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[approvals]\nproviders = ["prime-intellect"]\nmodels = ["intellect-4"]\n\n'
+        '[adapters.prime]\nenabled = true\nenabled_modes = ["implement"]\n',
+        encoding="utf-8",
+    )
+    state_dir = tmp_path / "state"
+    cfg = load_config(cfg_path)
+    svc = LegionService(config=cfg, state_dir=state_dir)
+
+    # First route binds campaign c_sens to in_house (even if no provider is eligible).
+    dec = svc.route(RouteRequest("c_sens", "t1", "a1", TaskKind.IMPLEMENTATION, Sensitivity.IN_HOUSE))
+    assert dec.selected is None
+    assert svc.get_campaign_sensitivity("c_sens") is Sensitivity.IN_HOUSE
+
+    # Unauthorized downgrade to nonsensitive is rejected.
+    with pytest.raises(ExecPolicyError) as exc_info:
+        svc.route(RouteRequest("c_sens", "t2", "a1", TaskKind.IMPLEMENTATION, Sensitivity.NONSENSITIVE))
+    assert exc_info.value.error_code == "SENSITIVITY_DOWNGRADE_UNAUTHORIZED"
+
+    # CLI `sensitivity show` reports stored tier.
+    rc = main(
+        [
+            "--config",
+            str(cfg_path),
+            "--state-dir",
+            str(state_dir),
+            "--json",
+            "sensitivity",
+            "show",
+            "--campaign-id",
+            "c_sens",
+        ]
+    )
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["sensitivity"] == "in_house"
+
+    # CLI `sensitivity reclassify` with interactive TTY + --scope downgrades cleanly.
+    reviewed = tmp_path / "reviewed.md"
+    reviewed.write_text("public spec\n", encoding="utf-8")
+    _mock_interactive_tty(monkeypatch, "RECLASSIFY c_sens TO nonsensitive")
+    rc = main(
+        [
+            "--config",
+            str(cfg_path),
+            "--state-dir",
+            str(state_dir),
+            "--json",
+            "sensitivity",
+            "reclassify",
+            "--campaign-id",
+            "c_sens",
+            "--to",
+            "nonsensitive",
+            "--reason",
+            "scrubbed for open release",
+            "--scope",
+            str(reviewed),
+        ]
+    )
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["new_sensitivity"] == "nonsensitive"
+
+    # Routing as nonsensitive now succeeds on PRIME.
+    dec2 = svc.route(RouteRequest("c_sens", "t2", "a1", TaskKind.IMPLEMENTATION, Sensitivity.NONSENSITIVE))
+    assert dec2.selected is not None
+    assert dec2.selected.provider is Provider.PRIME
+
+
+def test_exceptional_egress_routing_revalidation_and_revocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        '[approvals]\nproviders = ["prime-intellect"]\nmodels = ["intellect-4"]\n\n'
+        '[adapters.prime]\nenabled = true\nenabled_modes = ["implement"]\n',
+        encoding="utf-8",
+    )
+    state_dir = tmp_path / "state"
+    cfg = load_config(cfg_path)
+    svc = LegionService(config=cfg, state_dir=state_dir)
+
+    scope_file = tmp_path / "slice.py"
+    scope_file.write_text("print('ok')\n", encoding="utf-8")
+
+    # Without egress authorization, in_house cannot route to PRIME.
+    blocked = svc.route(
+        RouteRequest(
+            "c_eg",
+            "t_eg",
+            "a0",
+            TaskKind.IMPLEMENTATION,
+            Sensitivity.IN_HOUSE,
+            egress_scope=(str(scope_file),),
+        )
+    )
+    assert blocked.selected is None
+
+    # Authorize scoped egress via CLI.
+    _mock_interactive_tty(monkeypatch, "AUTHORIZE EGRESS t_eg TO prime")
+    rc = main(
+        [
+            "--config",
+            str(cfg_path),
+            "--state-dir",
+            str(state_dir),
+            "--json",
+            "egress",
+            "authorize",
+            "--task-id",
+            "t_eg",
+            "--deployment",
+            "prime",
+            "--provider",
+            "prime-intellect",
+            "--sensitivity",
+            "in_house",
+            "--scope",
+            str(scope_file),
+            "--reason",
+            "reviewed slice",
+            "--ttl-sec",
+            "600",
+        ]
+    )
+    assert rc == 0
+    eg_payload = json.loads(capsys.readouterr().out)
+    auth_id = eg_payload["auth_id"]
+
+    # Routing with matching --egress-scope selects PRIME and persists egress_auth_id.
+    routed = svc.route(
+        RouteRequest(
+            "c_eg",
+            "t_eg",
+            "a1",
+            TaskKind.IMPLEMENTATION,
+            Sensitivity.IN_HOUSE,
+            egress_scope=(str(scope_file),),
+        )
+    )
+    assert routed.selected is not None
+    assert routed.selected.provider is Provider.PRIME
+    assert routed.dispatch_id is not None
+    disp = svc.get_dispatch(dispatch_id=routed.dispatch_id)
+    assert disp.egress_auth_id == auth_id
+    assert disp.egress_scope == (str(scope_file),)
+
+    # Live revalidation succeeds while valid, then fails if scoped file mutates or auth is revoked.
+    svc._revalidate(disp, "prime")
+    scope_file.write_text("print('mutated secret')\n", encoding="utf-8")
+    with pytest.raises(ExecPolicyError, match="no longer valid"):
+        svc._revalidate(disp, "prime")
+
+    # Restore file content, then revoke via CLI: revalidation must still fail.
+    scope_file.write_text("print('ok')\n", encoding="utf-8")
+    svc._revalidate(disp, "prime")
+    rc = main(
+        [
+            "--config",
+            str(cfg_path),
+            "--state-dir",
+            str(state_dir),
+            "--json",
+            "egress",
+            "revoke",
+            "--auth-id",
+            auth_id,
+            "--reason",
+            "completed",
+        ]
+    )
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["event"] == "egress_revocation"
+    with pytest.raises(ExecPolicyError, match="no longer valid"):
+        svc._revalidate(disp, "prime")
+
+
+def test_prime_heartbeat_keeps_running_dispatch_alive_and_silent_expires(tmp_path: Path) -> None:
+    class _ManualClock:
+        def __init__(self, current: datetime) -> None:
+            self.current = current
+
+        def now_utc(self) -> datetime:
+            return self.current
+
+    clock = _ManualClock(datetime(2026, 12, 29, 12, 0, tzinfo=UTC))
+    cfg = LegionConfig(
+        approvals=ApprovalsConfig(providers=("prime-intellect",), models=("intellect-4",)),
+        adapters={
+            **LegionConfig().adapters,
+            "prime": AdapterConfig(
+                name="prime", enabled=True, enabled_modes=("implement",), max_concurrent_sessions=1
+            ),
+        },
+    )
+    svc = LegionService(config=cfg, state_dir=tmp_path, clock=clock)
+
+    r1 = svc.route(RouteRequest("c_hb", "t1", "a1", TaskKind.IMPLEMENTATION, Sensitivity.NONSENSITIVE))
+    assert r1.dispatch_id is not None
+    svc._store.claim_dispatch_for_exec(
+        dispatch_id=r1.dispatch_id,
+        lease_id=None,
+        cmd_basename="prime-agent",
+        allowed_binaries=("prime-agent",),
+        now_utc=clock.now_utc(),
+    )
+
+    # Advance 10 minutes and heartbeat: slot must remain occupied after 20 minutes total (> 900s).
+    clock.current += timedelta(minutes=10)
+    svc._store.heartbeat_dispatch(r1.dispatch_id, now_utc=clock.now_utc())
+    clock.current += timedelta(minutes=10)
+    r2_blocked = svc.route(
+        RouteRequest("c_hb", "t2", "a1", TaskKind.IMPLEMENTATION, Sensitivity.NONSENSITIVE)
+    )
+    assert r2_blocked.selected is None
+    assert svc.get_dispatch(dispatch_id=r1.dispatch_id).state is DispatchState.RUNNING
+
+    # Advance 16 minutes without heartbeat: silent RUNNING worker expires and frees capacity.
+    clock.current += timedelta(minutes=16)
+    r2_ok = svc.route(RouteRequest("c_hb", "t2", "a2", TaskKind.IMPLEMENTATION, Sensitivity.NONSENSITIVE))
+    assert r2_ok.selected is not None
+    assert r2_ok.selected.provider is Provider.PRIME
+    assert svc.get_dispatch(dispatch_id=r1.dispatch_id).state is DispatchState.TIMED_OUT
+
+    # Replaying the timed-out attempt must be rejected.
+    with pytest.raises(InvalidInputError, match="Terminal dispatch replay"):
+        svc.route(RouteRequest("c_hb", "t1", "a1", TaskKind.IMPLEMENTATION, Sensitivity.NONSENSITIVE))

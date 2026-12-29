@@ -11,6 +11,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
+from legion.authorization import (
+    EgressAuthorizationRecord,
+    ReclassificationRecord,
+    authorize_exceptional_egress,
+    reclassify_sensitivity,
+    revoke_egress_authorization,
+    verify_egress_authorization,
+)
 from legion.config import LegionConfig, resolve_shims_dir
 from legion.domain.errors import ExecPolicyError, InvalidInputError, QuotaPollError
 from legion.domain.models import (
@@ -48,11 +56,12 @@ from legion.routing.constraints import requires_cross_provider
 from legion.routing.policy import (
     CandidateExplain,
     ExplainTrace,
+    adapter_provider_name,
     check_adapter_and_model_policy,
     normalize_provider_name,
     select_model_in_family,
 )
-from legion.state.store import MAX_LEASE_TTL_SEC, CoordStore
+from legion.state.store import MAX_LEASE_TTL_SEC, CoordStore, stricter_sensitivity
 from legion.telemetry.logger import TelemetryLogger
 from legion.telemetry.reporter import ReportResult, generate_report, parse_since_window
 from legion.worker.adapters import WorkerMode, WorkerProvider
@@ -381,6 +390,98 @@ class LegionService:
             lease_state=None,
         )
 
+    def get_campaign_sensitivity(self, campaign_id: str) -> Sensitivity | None:
+        _validate_non_empty(campaign_id, "campaign_id")
+        raw = self._store.get_campaign_sensitivity(campaign_id)
+        return Sensitivity(raw) if raw is not None else None
+
+    def reclassify_campaign_sensitivity(
+        self,
+        *,
+        campaign_id: str,
+        target: Sensitivity | str,
+        reason: str,
+        scope_paths: Sequence[Path] = (),
+    ) -> ReclassificationRecord:
+        _validate_non_empty(campaign_id, "campaign_id")
+        try:
+            norm_target = Sensitivity(target)
+        except ValueError as exc:
+            raise InvalidInputError(f"Invalid sensitivity tier: {target!r}") from exc
+        stored = self._store.get_campaign_sensitivity(campaign_id)
+        previous = Sensitivity(stored) if stored is not None else Sensitivity.LOCAL_ONLY
+        rec = reclassify_sensitivity(
+            state_dir=self._state_dir,
+            campaign_id=campaign_id,
+            previous=previous,
+            target=norm_target,
+            reason=reason,
+            scope_paths=scope_paths,
+            clock=self._clock,
+        )
+        self._store.set_campaign_sensitivity(
+            campaign_id=campaign_id,
+            sensitivity=norm_target.value,
+            auth_id=rec.auth_id,
+            now_utc=rec.recorded_at_utc,
+        )
+        return rec
+
+    def authorize_egress(
+        self,
+        *,
+        task_id: str,
+        deployment_id: str,
+        destination_provider: str,
+        original_sensitivity: Sensitivity | str,
+        scope_paths: Sequence[Path],
+        reason: str,
+        ttl_sec: int = 1800,
+    ) -> EgressAuthorizationRecord:
+        try:
+            norm_sensitivity = Sensitivity(original_sensitivity)
+        except ValueError as exc:
+            raise InvalidInputError(f"Invalid sensitivity tier: {original_sensitivity!r}") from exc
+        return authorize_exceptional_egress(
+            state_dir=self._state_dir,
+            task_id=task_id,
+            deployment_id=deployment_id,
+            destination_provider=normalize_provider_name(destination_provider),
+            original_sensitivity=norm_sensitivity,
+            scope_paths=scope_paths,
+            reason=reason,
+            ttl_sec=ttl_sec,
+            clock=self._clock,
+        )
+
+    def revoke_egress(self, *, auth_id: str, reason: str) -> dict[str, Any]:
+        return revoke_egress_authorization(
+            state_dir=self._state_dir,
+            auth_id=auth_id,
+            reason=reason,
+            clock=self._clock,
+        )
+
+    def _verify_egress_for_adapter(
+        self,
+        *,
+        task_id: str,
+        adapter: WorkerProvider | Literal["local"],
+        sensitivity: Sensitivity,
+        scope: Sequence[str],
+    ) -> EgressAuthorizationRecord | None:
+        if adapter == "local" or not scope:
+            return None
+        return verify_egress_authorization(
+            state_dir=self._state_dir,
+            task_id=task_id,
+            deployment_id=adapter,
+            scope_paths=[Path(p) for p in scope],
+            destination_provider=adapter_provider_name(adapter),
+            original_sensitivity=sensitivity,
+            clock=self._clock,
+        )
+
     def _requires_shell(self, request: RouteRequest) -> bool:
         return (
             request.requires_shell
@@ -401,6 +502,16 @@ class LegionService:
             norm_tier = AssuranceTier(request.assurance_tier)
         except ValueError as exc:
             raise InvalidInputError(f"Invalid routing enum value: {exc}") from exc
+
+        stored_sens = self._store.check_and_bind_campaign_sensitivity(
+            campaign_id=request.campaign_id,
+            requested=norm_sensitivity.value,
+            now_utc=self._clock.now_utc(),
+            dry_run=request.dry_run,
+        )
+        norm_sensitivity = Sensitivity(
+            stricter_sensitivity(stored_sens, norm_sensitivity.value) or norm_sensitivity.value
+        )
 
         if request.lease_ttl_sec <= 0 or request.lease_ttl_sec > MAX_LEASE_TTL_SEC:
             raise InvalidInputError(
@@ -449,7 +560,17 @@ class LegionService:
             requires_shell=strict_shell,
         )
 
+        egress_auths: dict[str, EgressAuthorizationRecord] = {}
+
         def evaluate(adapter: WorkerProvider | Literal["local"], model: str) -> CandidateExplain:
+            egress_rec = self._verify_egress_for_adapter(
+                task_id=request.task_id,
+                adapter=adapter,
+                sensitivity=norm_sensitivity,
+                scope=norm_req.egress_scope,
+            )
+            if egress_rec is not None:
+                egress_auths[adapter] = egress_rec
             cand = check_adapter_and_model_policy(
                 config=self._config,
                 profile=profile,
@@ -463,6 +584,7 @@ class LegionService:
                 author_model=author_identity,
                 author_provider=resolved_author_prov,
                 shims=shims,
+                egress_authorized=(egress_rec is not None),
             )
             if adapter != "prime" and self._store.get_active_cooldown(
                 provider=cand.provider, now_utc=self._clock.now_utc()
@@ -475,8 +597,19 @@ class LegionService:
 
         warnings: list[str] = []
 
-        # Non-metered fast paths: never poll cloud providers on local_only or eligible PRIME-first.
-        if norm_sensitivity is Sensitivity.LOCAL_ONLY:
+        local_only_egress_authorized = norm_sensitivity is Sensitivity.LOCAL_ONLY and any(
+            self._verify_egress_for_adapter(
+                task_id=request.task_id,
+                adapter=cand_adapter,
+                sensitivity=norm_sensitivity,
+                scope=norm_req.egress_scope,
+            )
+            is not None
+            for cand_adapter in ("prime", "agy", "codex")
+        )
+
+        # Non-metered fast paths: never poll cloud providers on local_only (unless verified egress) or eligible PRIME-first.
+        if norm_sensitivity is Sensitivity.LOCAL_ONLY and not local_only_egress_authorized:
             resolution = self._config.resolve_model(Provider.LOCAL, norm_kind, norm_tier)
             local_reasons = list(evaluate("local", resolution.model).rejection_reasons)
             if requires_cross_provider(norm_kind, norm_tier) and norm_req.author_provider is Provider.LOCAL:
@@ -516,8 +649,18 @@ class LegionService:
                 dispatch_id=dispatch_id,
             )
 
+        prime_egress = (
+            self._verify_egress_for_adapter(
+                task_id=request.task_id,
+                adapter="prime",
+                sensitivity=norm_sensitivity,
+                scope=norm_req.egress_scope,
+            )
+            if norm_sensitivity is not Sensitivity.NONSENSITIVE and norm_req.egress_scope
+            else None
+        )
         if (
-            norm_sensitivity is Sensitivity.NONSENSITIVE
+            (norm_sensitivity is Sensitivity.NONSENSITIVE or prime_egress is not None)
             and norm_kind is TaskKind.IMPLEMENTATION
             and request.allow_prime
         ):
@@ -539,6 +682,8 @@ class LegionService:
                     trace[-1] = replace(prime_policy, eligible=False, rejection_reasons=(prime_warn,))
                     warnings.append(prime_warn)
                 else:
+                    if dispatch_id is not None and not request.dry_run and prime_egress is not None:
+                        self._store.set_dispatch_egress_auth(dispatch_id, prime_egress.auth_id)
                     return RouteDecision(
                         decision="SELECTED",
                         campaign_id=request.campaign_id,
@@ -551,7 +696,11 @@ class LegionService:
                         selected_pace_ratio=None,
                         candidates={},
                         warnings=(
-                            "PRIME_FIRST: routed nonsensitive implementation to PRIME without cloud lease",
+                            (
+                                f"EXCEPTIONAL_EGRESS: routed to PRIME under {prime_egress.auth_id}"
+                                if prime_egress is not None
+                                else "PRIME_FIRST: routed nonsensitive implementation to PRIME without cloud lease"
+                            ),
                         ),
                         dispatch_id=dispatch_id,
                     )
@@ -585,6 +734,7 @@ class LegionService:
                     author_model=author_identity,
                     author_provider=resolved_author_prov,
                     shims=shims,
+                    egress_authorized=(adapter_name in egress_auths),
                 )
                 if fallback:
                     cpol = fallback
@@ -648,9 +798,14 @@ class LegionService:
         )
 
         # Poll only policy-eligible cloud providers OUTSIDE the SQLite admission transaction.
+        poll_sensitivity = (
+            Sensitivity.IN_HOUSE
+            if norm_sensitivity is Sensitivity.LOCAL_ONLY and local_only_egress_authorized
+            else norm_sensitivity
+        )
         quota_res = self.get_quota(
             providers=tuple(eligible_metered),
-            sensitivity=norm_sensitivity,
+            sensitivity=poll_sensitivity,
             refresh=request.refresh,
         )
         warnings.extend(quota_res.warnings)
@@ -681,6 +836,10 @@ class LegionService:
                 candidates=evaluations,
                 warnings=tuple(warnings),
             )
+
+        win_adapter = metered_adapter_map[winner]
+        if dispatch_id is not None and not request.dry_run and win_adapter in egress_auths:
+            self._store.set_dispatch_egress_auth(dispatch_id, egress_auths[win_adapter].auth_id)
 
         selected_model = resolutions[winner]
         winner_eval = evaluations.get(winner)
@@ -754,19 +913,32 @@ class LegionService:
         mode: WorkerMode = (
             "implement" if d.kind in {TaskKind.IMPLEMENTATION, TaskKind.TEST_DESIGN} else "review"
         )
+        stored_camp = self._store.get_campaign_sensitivity(d.campaign_id)
+        effective_sens = Sensitivity(stricter_sensitivity(d.sensitivity, stored_camp) or d.sensitivity)
+        egress_rec = self._verify_egress_for_adapter(
+            task_id=d.task_id,
+            adapter=adapter,
+            sensitivity=effective_sens,
+            scope=d.egress_scope,
+        )
+        if d.egress_auth_id is not None and (egress_rec is None or egress_rec.auth_id != d.egress_auth_id):
+            raise ExecPolicyError(
+                "Dispatch exceptional egress authorization is no longer valid (revoked, expired, or scope mutated)"
+            )
         pol = check_adapter_and_model_policy(
             config=self._config,
             profile=profile,
             adapter_name=adapter,
             mode=mode,
             raw_model=d.model,
-            sensitivity=Sensitivity(d.sensitivity),
+            sensitivity=effective_sens,
             assurance_tier=AssuranceTier(d.assurance_tier),
             kind=d.kind,
             requires_shell=d.requires_shell,
             author_model=resolve_canonical_model(d.author_model),
             author_provider=d.author_provider,
             shims=shims,
+            egress_authorized=(egress_rec is not None),
         )
         if not pol.eligible:
             raise ExecPolicyError(f"Dispatch blocked by live policy: {','.join(pol.rejection_reasons)}")
@@ -839,6 +1011,7 @@ class LegionService:
 
         hb_interval: float | None = None
         hb_callback = None
+        active_dispatch_id = claimed_disp.dispatch_id
         if lease_rec is not None:
             ttl_sec = max(1.0, (lease_rec.expires_at_utc - lease_rec.created_at_utc).total_seconds())
             hb_interval = (
@@ -851,8 +1024,18 @@ class LegionService:
 
             def _renew() -> None:
                 self._store.renew_lease(active_lease_id, extend_sec=extend_sec, clock=self._clock)
+                self._store.heartbeat_dispatch(active_dispatch_id, now_utc=self._clock.now_utc())
 
             hb_callback = _renew
+        else:
+            hb_interval = (
+                heartbeat_interval_override_sec if heartbeat_interval_override_sec is not None else 60.0
+            )
+
+            def _heartbeat_only() -> None:
+                self._store.heartbeat_dispatch(active_dispatch_id, now_utc=self._clock.now_utc())
+
+            hb_callback = _heartbeat_only
 
         run_res = run_subprocess(
             cmd,
@@ -999,6 +1182,7 @@ class LegionService:
 
         hb_interval: float | None = None
         hb_callback = None
+        active_dispatch_id = claimed_disp.dispatch_id
         if lease_rec is not None:
             ttl_sec = max(1.0, (lease_rec.expires_at_utc - lease_rec.created_at_utc).total_seconds())
             hb_interval = (
@@ -1011,8 +1195,18 @@ class LegionService:
 
             def _renew() -> None:
                 self._store.renew_lease(active_lease_id, extend_sec=extend_sec, clock=self._clock)
+                self._store.heartbeat_dispatch(active_dispatch_id, now_utc=self._clock.now_utc())
 
             hb_callback = _renew
+        else:
+            hb_interval = (
+                heartbeat_interval_override_sec if heartbeat_interval_override_sec is not None else 60.0
+            )
+
+            def _heartbeat_only() -> None:
+                self._store.heartbeat_dispatch(active_dispatch_id, now_utc=self._clock.now_utc())
+
+            hb_callback = _heartbeat_only
 
         resolved_model = model if model is not None else _default_worker_model(provider, claimed_disp.model)
         resolved_effort = effort if effort is not None else claimed_disp.effort

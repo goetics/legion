@@ -63,21 +63,19 @@ def _require_human_tty_confirmation(
     *,
     prompt_summary: str,
     expected_phrase: str,
-    confirm_reader: Any | None = None,
 ) -> None:
-    """Reject autonomous workers and non-TTY callers; require explicit human confirmation phrase."""
-    worker_markers = ("LEGION_WORKER_ACTIVE", "GEMINI_CODEX_WORKER", "LEGION_AGY_WORKER")
-    if any(os.environ.get(m) == "1" for m in worker_markers):
-        raise InvalidInputError("Autonomous workers cannot perform human sensitivity or egress authorization")
-    if confirm_reader is None:
-        if not (sys.stdin.isatty() and sys.stderr.isatty()):
-            raise InvalidInputError(
-                "Human authorization requires an interactive TTY (non-interactive/agent execution refused)"
-            )
-        print(prompt_summary, file=sys.stderr)
-        typed = input(f"Type {expected_phrase!r} to confirm: ").strip()
-    else:
-        typed = str(confirm_reader(prompt_summary, expected_phrase)).strip()
+    """Reject autonomous workers and non-TTY callers; require an interactively typed confirmation phrase.
+
+    There is deliberately no programmatic confirmation hook: a caller-supplied string or callback is
+    not evidence of human authorization.
+    """
+    _reject_autonomous_worker()
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        raise InvalidInputError(
+            "Human authorization requires an interactive TTY (non-interactive/agent execution refused)"
+        )
+    print(prompt_summary, file=sys.stderr)
+    typed = input(f"Type {expected_phrase!r} to confirm: ").strip()
     if typed != expected_phrase:
         raise InvalidInputError(f"Authorization aborted: expected confirmation phrase {expected_phrase!r}")
 
@@ -159,8 +157,12 @@ def reclassify_sensitivity(
     reason: str,
     scope_paths: Sequence[Path] = (),
     clock: Clock | None = None,
-    confirm_reader: Any | None = None,
 ) -> ReclassificationRecord:
+    """Record a sensitivity reclassification; downgrades require interactive human confirmation.
+
+    ``previous`` must be the authoritative stored classification (supplied by LegionService), never a
+    caller assertion.
+    """
     _reject_autonomous_worker()
     if not campaign_id.strip():
         raise InvalidInputError("campaign_id must be non-empty")
@@ -171,6 +173,8 @@ def reclassify_sensitivity(
     scope_strs = tuple(str(p) for p in scope_paths)
     scope_hash = compute_scope_hash(scope_paths) if scope_paths else "sha256:empty"
     if is_downgrade:
+        if not scope_paths:
+            raise InvalidInputError("A sensitivity downgrade requires explicit reviewed --scope paths")
         summary = (
             f"SENSITIVITY DOWNGRADE: campaign={campaign_id} "
             f"{previous.value} -> {target.value} | scope={list(scope_strs)} | reason={reason}"
@@ -178,7 +182,6 @@ def reclassify_sensitivity(
         _require_human_tty_confirmation(
             prompt_summary=summary,
             expected_phrase=f"RECLASSIFY {campaign_id} TO {target.value}",
-            confirm_reader=confirm_reader,
         )
 
     now = (clock or SystemClock()).now_utc()
@@ -208,8 +211,8 @@ def authorize_exceptional_egress(
     reason: str,
     ttl_sec: int = 1800,
     clock: Clock | None = None,
-    confirm_reader: Any | None = None,
 ) -> EgressAuthorizationRecord:
+    _reject_autonomous_worker()
     if not task_id.strip() or not deployment_id.strip() or not reason.strip():
         raise InvalidInputError("task_id, deployment_id, and reason must be non-empty")
     if not scope_paths:
@@ -226,7 +229,6 @@ def authorize_exceptional_egress(
     _require_human_tty_confirmation(
         prompt_summary=summary,
         expected_phrase=f"AUTHORIZE EGRESS {task_id} TO {deployment_id}",
-        confirm_reader=confirm_reader,
     )
 
     now = (clock or SystemClock()).now_utc()
@@ -247,6 +249,27 @@ def authorize_exceptional_egress(
     return rec
 
 
+def revoke_egress_authorization(
+    *,
+    state_dir: Path,
+    auth_id: str,
+    reason: str,
+    clock: Clock | None = None,
+) -> dict[str, Any]:
+    """Append a revocation record; revocation only tightens policy and needs no confirmation."""
+    if not auth_id.strip() or not reason.strip():
+        raise InvalidInputError("auth_id and reason must be non-empty")
+    payload = {
+        "event": "egress_revocation",
+        "auth_id": auth_id.strip(),
+        "reason": reason.strip(),
+        "actor": getpass.getuser(),
+        "recorded_at_utc": format_utc((clock or SystemClock()).now_utc()),
+    }
+    _append_audit_record(state_dir, payload)
+    return payload
+
+
 def verify_egress_authorization(
     *,
     state_dir: Path,
@@ -259,9 +282,13 @@ def verify_egress_authorization(
 ) -> EgressAuthorizationRecord | None:
     """Verify a non-expired, non-revoked, scope-hash-matching, destination-bound egress authorization."""
     audit_path = state_dir / "telemetry" / "authorizations.jsonl"
-    if not audit_path.is_file():
+    if not audit_path.is_file() or not scope_paths:
         return None
-    current_hash = compute_scope_hash(scope_paths)
+    try:
+        current_hash = compute_scope_hash(scope_paths)
+    except InvalidInputError:
+        # Missing or unsupported scope paths can never match a reviewed scope.
+        return None
     now = (clock or SystemClock()).now_utc()
 
     records: list[dict[str, Any]] = []

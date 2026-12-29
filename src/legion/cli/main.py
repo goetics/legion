@@ -219,6 +219,81 @@ def _build_parser() -> argparse.ArgumentParser:
     p_route.add_argument(
         "--author-dispatch-id", default=None, help="Verified author dispatch ID for review provenance"
     )
+    p_route.add_argument(
+        "--egress-scope",
+        action="append",
+        default=[],
+        help="Reviewed file/directory path(s) covered by a verified exceptional egress authorization",
+    )
+
+    p_sens = sub.add_parser(
+        "sensitivity", parents=[sub_common], help="Inspect or reclassify campaign sensitivity"
+    )
+    sens_sub = p_sens.add_subparsers(dest="sensitivity_action", required=True)
+    p_sens_show = sens_sub.add_parser(
+        "show", parents=[sub_common], help="Show authoritative stored campaign sensitivity"
+    )
+    p_sens_show.add_argument("--campaign-id", required=True, help="Campaign identifier")
+    p_sens_reclass = sens_sub.add_parser(
+        "reclassify",
+        parents=[sub_common],
+        help="Reclassify campaign sensitivity (downgrades require interactive TTY confirmation and --scope)",
+    )
+    p_sens_reclass.add_argument("--campaign-id", required=True, help="Campaign identifier")
+    p_sens_reclass.add_argument(
+        "--to",
+        dest="target_sensitivity",
+        choices=[s.value for s in Sensitivity],
+        required=True,
+        help="Target sensitivity tier",
+    )
+    p_sens_reclass.add_argument("--reason", required=True, help="Reason for reclassification")
+    p_sens_reclass.add_argument(
+        "--scope",
+        type=Path,
+        action="append",
+        default=[],
+        help="Reviewed file/directory path(s) (required for sensitivity downgrades)",
+    )
+
+    p_egress = sub.add_parser(
+        "egress", parents=[sub_common], help="Authorize or revoke scope-bound exceptional egress"
+    )
+    egress_sub = p_egress.add_subparsers(dest="egress_action", required=True)
+    p_eg_auth = egress_sub.add_parser(
+        "authorize",
+        parents=[sub_common],
+        help="Authorize time- and scope-bound exceptional egress (requires interactive TTY confirmation)",
+    )
+    p_eg_auth.add_argument("--task-id", required=True, help="Task identifier")
+    p_eg_auth.add_argument(
+        "--deployment",
+        required=True,
+        help="Destination adapter or deployment ID (e.g. prime, codex, agy)",
+    )
+    p_eg_auth.add_argument("--provider", required=True, help="Destination provider name")
+    p_eg_auth.add_argument(
+        "--sensitivity",
+        choices=[s.value for s in Sensitivity],
+        required=True,
+        help="Original campaign sensitivity tier",
+    )
+    p_eg_auth.add_argument(
+        "--scope",
+        type=Path,
+        action="append",
+        required=True,
+        help="Reviewed file/directory path(s) covered by this authorization",
+    )
+    p_eg_auth.add_argument("--reason", required=True, help="Reason for exceptional egress")
+    p_eg_auth.add_argument(
+        "--ttl-sec", type=int, default=1800, help="Authorization TTL in seconds (default: 1800)"
+    )
+    p_eg_rev = egress_sub.add_parser(
+        "revoke", parents=[sub_common], help="Revoke an active exceptional egress authorization"
+    )
+    p_eg_rev.add_argument("--auth-id", required=True, help="Egress authorization ID to revoke")
+    p_eg_rev.add_argument("--reason", required=True, help="Reason for revocation")
 
     p_install = sub.add_parser(
         "install", parents=[sub_common], help="Discover adapters and initialize/reconcile config.toml"
@@ -506,6 +581,7 @@ def _run_route(service: LegionService, args: argparse.Namespace, default_ttl: in
         profile=args.profile,
         author_model=args.author_model,
         author_dispatch_id=args.author_dispatch_id,
+        egress_scope=tuple(args.egress_scope),
     )
     if getattr(args, "explain", False):
         trace = service.explain_route(request=req)
@@ -1245,6 +1321,61 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_record(service, args, clock)
         if args.command == "route":
             return _run_route(service, args, config.default_lease_ttl_sec)
+        if args.command == "sensitivity":
+            if args.sensitivity_action == "show":
+                sens = service.get_campaign_sensitivity(args.campaign_id)
+                if args.as_json:
+                    _print_json(
+                        {
+                            "schema_version": SCHEMA_VERSION,
+                            "campaign_id": args.campaign_id,
+                            "sensitivity": sens.value if sens is not None else None,
+                        }
+                    )
+                else:
+                    print(
+                        f"Campaign {args.campaign_id}: sensitivity={sens.value if sens is not None else 'unbound'}"
+                    )
+                return EXIT_OK
+            rec = service.reclassify_campaign_sensitivity(
+                campaign_id=args.campaign_id,
+                target=Sensitivity(args.target_sensitivity),
+                reason=args.reason,
+                scope_paths=args.scope,
+            )
+            if args.as_json:
+                _print_json({"schema_version": SCHEMA_VERSION, **rec.to_dict()})
+            else:
+                print(
+                    f"Reclassified {rec.campaign_id}: {rec.previous_sensitivity.value} -> "
+                    f"{rec.new_sensitivity.value} ({rec.auth_id})"
+                )
+            return EXIT_OK
+        if args.command == "egress":
+            if args.egress_action == "authorize":
+                eg = service.authorize_egress(
+                    task_id=args.task_id,
+                    deployment_id=args.deployment,
+                    destination_provider=args.provider,
+                    original_sensitivity=Sensitivity(args.sensitivity),
+                    scope_paths=args.scope,
+                    reason=args.reason,
+                    ttl_sec=args.ttl_sec,
+                )
+                if args.as_json:
+                    _print_json({"schema_version": SCHEMA_VERSION, **eg.to_dict()})
+                else:
+                    print(
+                        f"Authorized egress {eg.auth_id}: task={eg.task_id} "
+                        f"deployment={eg.deployment_id} expires={format_utc(eg.expires_at_utc)}"
+                    )
+                return EXIT_OK
+            rev = service.revoke_egress(auth_id=args.auth_id, reason=args.reason)
+            if args.as_json:
+                _print_json({"schema_version": SCHEMA_VERSION, **rev})
+            else:
+                print(f"Revoked egress {args.auth_id}")
+            return EXIT_OK
         if args.command == "lease":
             return _run_lease(service, args)
         if args.command == "report":

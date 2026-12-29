@@ -271,7 +271,7 @@ def test_local_only_and_prime_first_fast_paths(tmp_path: Path) -> None:
 
     local_dec = svc.route(
         RouteRequest(
-            campaign_id="c1",
+            campaign_id="c-local",
             task_id="t-local",
             attempt_id="a1",
             kind=TaskKind.IMPLEMENTATION,

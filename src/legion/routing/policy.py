@@ -41,6 +41,11 @@ def normalize_provider_name(provider: str) -> str:
     return _PROVIDER_NORMALIZE.get(provider.strip().lower(), provider.strip().lower())
 
 
+def adapter_provider_name(adapter: str) -> str:
+    """Return the normalized inference provider a built-in adapter sends traffic to."""
+    return _ADAPTER_TO_PROVIDER.get(adapter, normalize_provider_name(adapter))
+
+
 @dataclass(frozen=True)
 class CandidateExplain:
     adapter: str
@@ -116,8 +121,14 @@ def check_adapter_and_model_policy(
     author_provider: str | None = None,
     deployment: DeploymentSpec | None = None,
     shims: tuple[ShimOverlay, ...] = (),
+    egress_authorized: bool = False,
 ) -> CandidateExplain:
-    """Single policy enforcement point shared by route, explain, and direct worker run."""
+    """Single policy enforcement point shared by route, explain, and direct worker run.
+
+    ``egress_authorized`` must only be set after LegionService has verified a human-authorized,
+    unexpired, unrevoked, scope- and destination-bound egress record. It relaxes the sensitivity
+    egress gate for that destination only; every other predicate still applies.
+    """
     reasons: list[str] = []
     concessions_used: list[str] = []
 
@@ -199,11 +210,17 @@ def check_adapter_and_model_policy(
     if adapter_cfg.entitled_models is not None and canonical_id not in adapter_cfg.entitled_models:
         reasons.append("MODEL_UNENTITLED")
 
-    # 8. Sensitivity / egress gate (profiles can NEVER override sensitivity).
+    # 8. Sensitivity / egress gate (profiles can NEVER override sensitivity; only verified human egress).
+    sensitivity_reason: str | None = None
     if sensitivity is Sensitivity.LOCAL_ONLY and provider_name != "local":
-        reasons.append("SENSITIVITY_LOCAL_ONLY")
+        sensitivity_reason = "SENSITIVITY_LOCAL_ONLY"
     elif sensitivity is Sensitivity.IN_HOUSE and provider_name == "prime-intellect":
-        reasons.append("SENSITIVITY_PRIME_FORBIDDEN")
+        sensitivity_reason = "SENSITIVITY_PRIME_FORBIDDEN"
+    if sensitivity_reason is not None:
+        if egress_authorized:
+            concessions_used.append("exceptional_egress")
+        else:
+            reasons.append(sensitivity_reason)
 
     # 9. Shell capability check.
     if (
@@ -263,6 +280,7 @@ def select_model_in_family(
     author_model: ModelIdentity | None = None,
     author_provider: str | None = None,
     shims: tuple[ShimOverlay, ...] = (),
+    egress_authorized: bool = False,
 ) -> tuple[CandidateExplain | None, tuple[CandidateExplain, ...]]:
     """Stage 1 (version) + Stage 2 (within-family bounded variant) failover."""
     allow_below = assurance_tier in profile.concessions.allow_below_variant_floor
@@ -305,6 +323,7 @@ def select_model_in_family(
                 author_model=author_model,
                 author_provider=author_provider,
                 shims=shims,
+                egress_authorized=egress_authorized,
             )
             if cand.eligible and is_below_floor and allow_below:
                 cand = CandidateExplain(

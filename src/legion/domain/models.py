@@ -366,6 +366,9 @@ class DispatchRecord:
     author_model: str | None = None
     author_provider: str | None = None
     requires_shell: bool | None = None
+    egress_scope: tuple[str, ...] = ()
+    egress_auth_id: str | None = None
+    heartbeat_at_utc: datetime | None = None
     started_at_utc: datetime | None = None
     finished_at_utc: datetime | None = None
     exit_code: int | None = None
@@ -430,6 +433,7 @@ class RouteRequest:
     author_dispatch_id: str | None = None
     profile_fingerprint: str | None = None
     requires_shell: bool | None = None
+    egress_scope: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
