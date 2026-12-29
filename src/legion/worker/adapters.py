@@ -41,6 +41,8 @@ def build_worker_prompt(
     mode: WorkerMode,
     owned_paths: Sequence[str] = (),
     locked_test_paths: Sequence[str] = (),
+    provider: WorkerProvider | None = None,
+    prompt_guards: Sequence[str] = (),
 ) -> str:
     task = task.strip()
     if not task:
@@ -60,6 +62,15 @@ def build_worker_prompt(
         )
     else:
         raise InvalidInputError(f"Unsupported worker mode: {mode}")
+    guards = list(prompt_guards)
+    if provider == "agy" and mode == "review":
+        git_guard = (
+            "Do not read or access .git/* paths (including .git/HEAD); inspect tracked source files only."
+        )
+        if git_guard not in guards:
+            guards.append(git_guard)
+    if guards:
+        preamble = preamble + "\n" + "\n".join(guards)
     return f"{preamble}\n\n{task}"
 
 
@@ -103,7 +114,10 @@ def build_worker_command(
         env["GEMINI_CODEX_WORKER"] = "1"
         stdin_text = prompt
     elif provider == "agy":
+        from legion.worker.capabilities import resolve_effective_effort
+
         agy_mode = "accept-edits" if mode == "implement" else "plan"
+        eff_effort, _ = resolve_effective_effort("agy", model, mode, effort)
         argv = [
             "agy",
             "--output-format",
@@ -115,8 +129,8 @@ def build_worker_command(
         ]
         if model:
             argv.extend(["--model", model])
-        if effort:
-            argv.extend(["--effort", effort])
+        if eff_effort:
+            argv.extend(["--effort", eff_effort])
         if timeout_sec is not None and timeout_sec > 0:
             argv.extend(["--print-timeout", f"{max(1, math.ceil(timeout_sec))}s"])
         argv.append(f"--print={prompt}")

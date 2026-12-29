@@ -10,13 +10,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal, Protocol
 
-from legion.config import LegionConfig
+from legion.config import LegionConfig, resolve_shims_dir
 from legion.domain.errors import InvalidInputError, QuotaPollError
 from legion.domain.models import (
     BPS_SCALE,
     SCHEMA_VERSION,
     AssuranceTier,
     AttemptEvent,
+    CandidateEvaluation,
     Clock,
     DispatchRecord,
     DispatchState,
@@ -37,14 +38,23 @@ from legion.domain.models import (
     TaskKind,
     format_utc,
 )
+from legion.domain.taxonomy import resolve_canonical_model
 from legion.exec.runner import run_subprocess
 from legion.quota.agy import AgyPoller
 from legion.quota.codex import CodexPoller
 from legion.routing.constraints import requires_cross_provider
+from legion.routing.policy import (
+    CandidateExplain,
+    ExplainTrace,
+    check_adapter_and_model_policy,
+    normalize_provider_name,
+)
 from legion.state.store import MAX_LEASE_TTL_SEC, CoordStore
 from legion.telemetry.logger import TelemetryLogger
 from legion.telemetry.reporter import ReportResult, generate_report, parse_since_window
 from legion.worker.adapters import WorkerMode, WorkerProvider
+from legion.worker.capabilities import load_active_shims
+from legion.worker.diagnostics import FailureClass, append_failure_event, classify_worker_failure
 from legion.worker.runner import WorkerRunResult, run_worker
 
 _MAX_ERROR_DIAGNOSTIC_BYTES = 512
@@ -388,16 +398,62 @@ class LegionService:
         if request.est_wk_bps is not None and not (0 <= request.est_wk_bps <= BPS_SCALE):
             raise InvalidInputError(f"est_wk_bps must be in [0, {BPS_SCALE}], got {request.est_wk_bps}")
 
-        if requires_cross_provider(norm_kind, norm_tier) and request.author_provider is None:
+        if (
+            requires_cross_provider(norm_kind, norm_tier)
+            and request.author_provider is None
+            and request.author_model is None
+            and request.author_dispatch_id is None
+        ):
             raise InvalidInputError(
-                f"author_provider is required for kind={norm_kind.value} at assurance_tier={norm_tier.value}"
+                f"author_provider, author_model, or author_dispatch_id is required for kind={norm_kind.value} at assurance_tier={norm_tier.value}"
             )
+
+        profile = self._config.get_profile(request.profile)
+        mode: WorkerMode = (
+            "implement" if norm_kind in {TaskKind.IMPLEMENTATION, TaskKind.TEST_DESIGN} else "review"
+        )
+        strict_shell = (
+            request.requires_shell
+            if request.requires_shell is not None
+            else (
+                norm_kind is TaskKind.IMPLEMENTATION
+                and (self._config.approvals.explicit or self._config.get_adapter("agy").configured)
+            )
+        )
+        resolved_author_raw = request.author_model
+        resolved_author_prov = request.author_provider.value if request.author_provider is not None else None
+        if request.author_dispatch_id is not None:
+            author_disp = self._store.get_dispatch(dispatch_id=request.author_dispatch_id)
+            resolved_author_raw = author_disp.model
+            resolved_author_prov = author_disp.provider.value
+        author_identity = resolve_canonical_model(resolved_author_raw)
+        shims = load_active_shims(resolve_shims_dir())
 
         warnings: list[str] = []
 
         # Non-metered fast paths: never poll cloud providers on local_only or eligible PRIME-first.
         if norm_sensitivity is Sensitivity.LOCAL_ONLY:
+            resolution = self._config.resolve_model(Provider.LOCAL, norm_kind, norm_tier)
+            approved_provs = {normalize_provider_name(p) for p in self._config.approvals.providers}
+            local_reasons: list[str] = []
+            if "local" not in approved_provs:
+                local_reasons.append("PROVIDER_UNAPPROVED")
+            local_ident = resolve_canonical_model(resolution.model)
+            local_canon = local_ident.model if local_ident is not None else resolution.model
+            if local_canon not in self._config.approvals.models:
+                local_reasons.append("MODEL_UNAPPROVED")
+            if (
+                local_canon in self._config.mandatory_prohibitions
+                or "local" in self._config.mandatory_prohibitions
+            ):
+                local_reasons.append("MANDATORY_PROHIBITION")
+            if profile.restrictions.allowed_providers is not None and "local" not in {
+                normalize_provider_name(p) for p in profile.restrictions.allowed_providers
+            }:
+                local_reasons.append("PROFILE_PROVIDER_RESTRICTED")
             if requires_cross_provider(norm_kind, norm_tier) and request.author_provider is Provider.LOCAL:
+                local_reasons.append("LOCAL_ONLY_SELF_REVIEW_BLOCKED")
+            if local_reasons:
                 return RouteDecision(
                     decision="NO_ELIGIBLE_PROVIDER",
                     campaign_id=request.campaign_id,
@@ -409,11 +465,8 @@ class LegionService:
                     selected_score=None,
                     selected_pace_ratio=None,
                     candidates={},
-                    warnings=(
-                        "LOCAL_ONLY_SELF_REVIEW_BLOCKED: cannot select local provider to review local author",
-                    ),
+                    warnings=tuple(local_reasons),
                 )
-            resolution = self._config.resolve_model(Provider.LOCAL, norm_kind, norm_tier)
             norm_req = RouteRequest(
                 campaign_id=request.campaign_id,
                 task_id=request.task_id,
@@ -452,38 +505,129 @@ class LegionService:
             and norm_kind is TaskKind.IMPLEMENTATION
             and request.allow_prime
         ):
-            resolution = self._config.resolve_model(Provider.PRIME, norm_kind, norm_tier)
-            norm_req = RouteRequest(
-                campaign_id=request.campaign_id,
-                task_id=request.task_id,
-                attempt_id=request.attempt_id,
-                kind=norm_kind,
+            prime_res = self._config.resolve_model(Provider.PRIME, norm_kind, norm_tier)
+            prime_policy = check_adapter_and_model_policy(
+                config=self._config,
+                profile=profile,
+                adapter_name="prime",
+                mode="implement",
+                raw_model=prime_res.model,
                 sensitivity=norm_sensitivity,
                 assurance_tier=norm_tier,
-                author_provider=request.author_provider,
-                allow_prime=request.allow_prime,
-                lease_ttl_sec=request.lease_ttl_sec,
-                refresh=request.refresh,
-                dry_run=request.dry_run,
+                kind=norm_kind,
+                requires_shell=strict_shell,
+                author_model=author_identity,
+                author_provider=resolved_author_prov,
+                shims=shims,
             )
-            dispatch_id, replayed = self._store.admit_non_metered_dispatch(
-                request=norm_req,
-                resolution=resolution,
-                clock=self._clock,
+            if not prime_policy.eligible:
+                warnings.append(
+                    f"PRIME_POLICY_EXCLUDED: {','.join(prime_policy.rejection_reasons)}; falling back"
+                )
+            else:
+                prime_cfg = self._config.get_adapter("prime")
+                norm_req = RouteRequest(
+                    campaign_id=request.campaign_id,
+                    task_id=request.task_id,
+                    attempt_id=request.attempt_id,
+                    kind=norm_kind,
+                    sensitivity=norm_sensitivity,
+                    assurance_tier=norm_tier,
+                    author_provider=request.author_provider,
+                    allow_prime=request.allow_prime,
+                    lease_ttl_sec=request.lease_ttl_sec,
+                    refresh=request.refresh,
+                    dry_run=request.dry_run,
+                )
+                dispatch_id, replayed, prime_warn = self._store.admit_prime_dispatch_atomically(
+                    request=norm_req,
+                    resolution=prime_res,
+                    max_concurrent_sessions=prime_cfg.max_concurrent_sessions,
+                    clock=self._clock,
+                )
+                if prime_warn is not None:
+                    warnings.append(prime_warn)
+                else:
+                    return RouteDecision(
+                        decision="SELECTED",
+                        campaign_id=request.campaign_id,
+                        task_id=request.task_id,
+                        attempt_id=request.attempt_id,
+                        lease_id=None,
+                        lease_replayed=replayed,
+                        selected=prime_res,
+                        selected_score=None,
+                        selected_pace_ratio=None,
+                        candidates={},
+                        warnings=(
+                            "PRIME_FIRST: routed nonsensitive implementation to PRIME without cloud lease",
+                        ),
+                        dispatch_id=dispatch_id,
+                    )
+
+        # Evaluate policy eligibility for metered providers BEFORE polling quota or admitting leases.
+        metered_policy: dict[QuotaProvider, CandidateExplain] = {}
+        metered_adapter_map: dict[QuotaProvider, WorkerProvider] = {
+            QuotaProvider.GOOGLE: "agy",
+            QuotaProvider.OPENAI: "codex",
+        }
+        eligible_metered: list[QuotaProvider] = []
+        for qprov, adapter_name in metered_adapter_map.items():
+            cand_res = self._config.resolve_model(Provider(qprov.value), norm_kind, norm_tier)
+            enforce_provenance = (
+                author_identity is not None or self._config.approvals.explicit or request.profile is not None
             )
+            eff_author_prov = resolved_author_prov if enforce_provenance else None
+            cpol = check_adapter_and_model_policy(
+                config=self._config,
+                profile=profile,
+                adapter_name=adapter_name,
+                mode=mode,
+                raw_model=cand_res.model,
+                sensitivity=norm_sensitivity,
+                assurance_tier=norm_tier,
+                kind=norm_kind if enforce_provenance else TaskKind.IMPLEMENTATION,
+                requires_shell=strict_shell,
+                author_model=author_identity,
+                author_provider=eff_author_prov,
+                shims=shims,
+            )
+            metered_policy[qprov] = cpol
+            if cpol.eligible:
+                eligible_metered.append(qprov)
+            else:
+                warnings.append(f"{qprov.value}: excluded by policy ({','.join(cpol.rejection_reasons)})")
+
+        if not eligible_metered:
+            rejected_evals = {
+                qp: CandidateEvaluation(
+                    provider=qp,
+                    eligible=False,
+                    excluded_reasons=metered_policy[qp].rejection_reasons,
+                    score=None,
+                    pace_ratio=None,
+                    used_wk_bps=None,
+                    used_5h_bps=None,
+                    inflight_wk_bps=0,
+                    inflight_5h_bps=0,
+                    active_leases=0,
+                    projected_rem_wk_bps=None,
+                    projected_used_5h_bps=None,
+                )
+                for qp in (QuotaProvider.GOOGLE, QuotaProvider.OPENAI)
+            }
             return RouteDecision(
-                decision="SELECTED",
+                decision="NO_ELIGIBLE_PROVIDER",
                 campaign_id=request.campaign_id,
                 task_id=request.task_id,
                 attempt_id=request.attempt_id,
                 lease_id=None,
-                lease_replayed=replayed,
-                selected=resolution,
+                lease_replayed=False,
+                selected=None,
                 selected_score=None,
                 selected_pace_ratio=None,
-                candidates={},
-                warnings=("PRIME_FIRST: routed nonsensitive implementation to PRIME without cloud lease",),
-                dispatch_id=dispatch_id,
+                candidates=rejected_evals,
+                warnings=tuple(warnings),
             )
 
         est_tokens = request.est_tokens
@@ -502,9 +646,9 @@ class LegionService:
             else self._config.default_est_wk_bps(norm_kind)
         )
 
-        # Poll cloud providers OUTSIDE the SQLite admission transaction.
+        # Poll only policy-eligible cloud providers OUTSIDE the SQLite admission transaction.
         quota_res = self.get_quota(
-            providers=(QuotaProvider.GOOGLE, QuotaProvider.OPENAI),
+            providers=tuple(eligible_metered),
             sensitivity=norm_sensitivity,
             refresh=request.refresh,
         )
@@ -535,6 +679,44 @@ class LegionService:
             clock=self._clock,
             config=self._config,
         )
+
+        if winner is not None and winner not in eligible_metered:
+            if lease is not None:
+                self._store.cancel_lease(
+                    lease.lease_id,
+                    reason=f"policy excluded: {','.join(metered_policy[winner].rejection_reasons)}",
+                    clock=self._clock,
+                )
+            merged = dict(evaluations)
+            for qp, cpol in metered_policy.items():
+                if not cpol.eligible:
+                    merged[qp] = CandidateEvaluation(
+                        provider=qp,
+                        eligible=False,
+                        excluded_reasons=cpol.rejection_reasons,
+                        score=None,
+                        pace_ratio=None,
+                        used_wk_bps=None,
+                        used_5h_bps=None,
+                        inflight_wk_bps=0,
+                        inflight_5h_bps=0,
+                        active_leases=0,
+                        projected_rem_wk_bps=None,
+                        projected_used_5h_bps=None,
+                    )
+            return RouteDecision(
+                decision="NO_ELIGIBLE_PROVIDER",
+                campaign_id=request.campaign_id,
+                task_id=request.task_id,
+                attempt_id=request.attempt_id,
+                lease_id=None,
+                lease_replayed=False,
+                selected=None,
+                selected_score=None,
+                selected_pace_ratio=None,
+                candidates=merged,
+                warnings=tuple(warnings),
+            )
 
         if winner is None:
             return RouteDecision(
@@ -850,6 +1032,36 @@ class LegionService:
                 f"Worker provider {provider!r} does not match dispatch {existing.dispatch_id!r} "
                 f"provider {existing.provider.value!r}"
             )
+        expected_mode: WorkerMode = (
+            "implement" if existing.kind in {TaskKind.IMPLEMENTATION, TaskKind.TEST_DESIGN} else "review"
+        )
+        if mode != expected_mode:
+            raise InvalidInputError(
+                f"Worker mode {mode!r} does not match dispatch {existing.dispatch_id!r} kind {existing.kind.value!r}"
+            )
+        if model is not None:
+            req_ident = resolve_canonical_model(model)
+            disp_ident = resolve_canonical_model(existing.model)
+            if req_ident is not None and disp_ident is not None and req_ident.model != disp_ident.model:
+                raise InvalidInputError(
+                    f"Model override {model!r} conflicts with routed dispatch model {existing.model!r}"
+                )
+        live_pol = check_adapter_and_model_policy(
+            config=self._config,
+            profile=self._config.get_profile(),
+            adapter_name=provider,
+            mode=mode,
+            raw_model=existing.model,
+            sensitivity=Sensitivity.NONSENSITIVE,
+            assurance_tier=AssuranceTier.STANDARD,
+            kind=existing.kind,
+            requires_shell=(mode == "implement" and self._config.approvals.explicit),
+            shims=load_active_shims(resolve_shims_dir()),
+        )
+        if not live_pol.eligible:
+            raise InvalidInputError(
+                f"Dispatch {existing.dispatch_id!r} blocked by live policy: {','.join(live_pol.rejection_reasons)}"
+            )
 
         allowed_bins = self._config.exec_allowed_binaries.get(existing.provider, ())
         claimed_disp, lease_rec = self._store.claim_dispatch_for_exec(
@@ -1085,6 +1297,62 @@ class LegionService:
             total_tokens=u_total,
             cost_usd=u_cost,
         )
+
+        # Classify failures & record cooldown AFTER terminalizing dispatch so I/O errors never strand it (M4).
+        if (
+            worker_res.spawn_error is not None
+            or worker_res.timed_out
+            or worker_res.exit_code != 0
+            or (mode == "implement" and (worker_res.check_result is None or not worker_res.check_result.ok))
+        ):
+            try:
+                stdout_txt = (
+                    Path(worker_res.stdout_log).read_text(encoding="utf-8", errors="replace")
+                    if Path(worker_res.stdout_log).is_file()
+                    else ""
+                )
+                stderr_txt = (
+                    Path(worker_res.stderr_log).read_text(encoding="utf-8", errors="replace")
+                    if Path(worker_res.stderr_log).is_file()
+                    else ""
+                )
+                diag = classify_worker_failure(
+                    provider=provider,
+                    model=resolved_model or claimed_disp.model,
+                    mode=mode,
+                    exit_code=worker_res.exit_code,
+                    timed_out=worker_res.timed_out,
+                    spawn_error=worker_res.spawn_error,
+                    stdout_text=stdout_txt,
+                    stderr_text=stderr_txt,
+                    policy_violation=(
+                        mode == "implement"
+                        and worker_res.exit_code == 0
+                        and (worker_res.check_result is None or not worker_res.check_result.ok)
+                    ),
+                )
+                if diag is not None:
+                    append_failure_event(
+                        self._state_dir,
+                        diag.to_record(
+                            event_id=str(uuid.uuid4()),
+                            recorded_at_utc=finished_now,
+                            campaign_id=claimed_disp.campaign_id,
+                            task_id=claimed_disp.task_id,
+                        ),
+                    )
+                    if diag.failure_class is FailureClass.RATE_LIMIT_429:
+                        acfg = self._config.get_adapter(provider)
+                        prov_key = "prime-intellect" if provider == "prime" else claimed_disp.provider.value
+                        self._store.record_provider_cooldown(
+                            provider=prov_key,
+                            model=diag.model,
+                            cooldown_sec=acfg.rate_limit_cooldown_sec,
+                            reason="HTTP 429 rate limit",
+                            now_utc=finished_now,
+                        )
+            except OSError:
+                pass
         return replace(
             worker_res,
             dispatch_id=claimed_disp.dispatch_id,
@@ -1100,6 +1368,91 @@ class LegionService:
     def cancel_lease(self, lease_id: str, *, reason: str) -> LeaseRecord:
         _validate_non_empty(lease_id, "lease_id")
         return self._store.cancel_lease(lease_id, reason=reason, clock=self._clock)
+
+    def list_sessions(self) -> dict[str, Any]:
+        return self._store.list_active_sessions(self._clock.now_utc())
+
+    def explain_route(
+        self,
+        *,
+        kind: TaskKind,
+        sensitivity: Sensitivity,
+        assurance_tier: AssuranceTier,
+        profile_name: str | None = None,
+        author_model_raw: str | None = None,
+        author_dispatch_id: str | None = None,
+        author_provider: str | None = None,
+        requires_shell: bool | None = None,
+    ) -> ExplainTrace:
+        """Side-effect-free routing explanation using the unified PolicyEngine."""
+        profile = self._config.get_profile(profile_name)
+        mode: WorkerMode = (
+            "implement" if kind in {TaskKind.IMPLEMENTATION, TaskKind.TEST_DESIGN} else "review"
+        )
+        req_shell = (kind is TaskKind.IMPLEMENTATION) if requires_shell is None else requires_shell
+
+        resolved_author_raw = author_model_raw
+        if author_dispatch_id is not None:
+            disp = self._store.get_dispatch(dispatch_id=author_dispatch_id)
+            resolved_author_raw = disp.model
+            author_provider = disp.provider.value
+        author_identity = resolve_canonical_model(resolved_author_raw)
+
+        candidates: list[CandidateExplain] = []
+        selected: CandidateExplain | None = None
+        adapter_pairs: tuple[tuple[WorkerProvider, Provider], ...] = (
+            ("prime", Provider.PRIME),
+            ("codex", Provider.OPENAI),
+            ("agy", Provider.GOOGLE),
+            ("claude", Provider.ANTHROPIC),
+        )
+        for adapter_name, prov_enum in adapter_pairs:
+            if prov_enum is Provider.ANTHROPIC:
+                cand_model = "claude-sonnet-5.5"
+            else:
+                cand_model = self._config.resolve_model(prov_enum, kind, assurance_tier).model
+            cand = check_adapter_and_model_policy(
+                config=self._config,
+                profile=profile,
+                adapter_name=adapter_name,
+                mode=mode,
+                raw_model=cand_model,
+                sensitivity=sensitivity,
+                assurance_tier=assurance_tier,
+                kind=kind,
+                requires_shell=req_shell,
+                author_model=author_identity,
+                author_provider=author_provider,
+            )
+            candidates.append(cand)
+            if cand.eligible and selected is None:
+                selected = cand
+
+        concessions_avail: list[str] = []
+        if assurance_tier in profile.concessions.allow_below_variant_floor:
+            concessions_avail.append("allow_below_variant_floor")
+        if assurance_tier in profile.concessions.allow_same_family_review:
+            concessions_avail.append("allow_same_family_review")
+        if assurance_tier in profile.concessions.allow_reserve_floor_bypass:
+            concessions_avail.append("allow_reserve_floor_bypass")
+        if assurance_tier in profile.concessions.defer_independent_review:
+            concessions_avail.append("defer_independent_review")
+
+        return ExplainTrace(
+            profile=profile.name,
+            profile_fingerprint=profile.fingerprint(),
+            assurance_tier=assurance_tier.value,
+            kind=kind.value,
+            sensitivity=sensitivity.value,
+            requires_shell=req_shell,
+            author_model=author_identity.model if author_identity is not None else None,
+            candidates=tuple(candidates),
+            selected_model=selected.model if selected is not None else None,
+            selected_adapter=selected.adapter if selected is not None else None,
+            selected_provider=selected.provider if selected is not None else None,
+            concessions_available=tuple(concessions_avail),
+            concessions_exercised=selected.concessions_exercised if selected is not None else (),
+        )
 
     def report(
         self,

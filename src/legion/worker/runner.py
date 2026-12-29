@@ -139,7 +139,11 @@ def run_worker(
     if max_turns < 1:
         raise InvalidInputError("max_turns must be at least 1")
     prompt = build_worker_prompt(
-        task, mode=mode, owned_paths=owned_paths, locked_test_paths=locked_test_paths
+        task,
+        mode=mode,
+        owned_paths=owned_paths,
+        locked_test_paths=locked_test_paths,
+        provider=provider,
     )
     if job_id is None:
         job_id = uuid.uuid4().hex

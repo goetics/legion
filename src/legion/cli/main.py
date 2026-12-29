@@ -11,7 +11,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, NoReturn
 
-from legion.config import load_config, resolve_state_dir
+from legion.authorization import authorize_exceptional_egress, reclassify_sensitivity
+from legion.config import default_config_path, load_config, resolve_shims_dir, resolve_state_dir
 from legion.decisions.calibrate import (
     calibrate_traces,
     format_reliability_table,
@@ -49,7 +50,9 @@ from legion.domain.models import (
     bps_to_pct,
     format_utc,
 )
+from legion.install import discover_adapters, run_doctor, run_install, set_adapter_enabled
 from legion.service import ExecResult, LegionService, QuotaResult, RecordResult
+from legion.shims import apply_proposed_shim, export_failure_report_markdown, summarize_failures
 from legion.telemetry.reporter import ReportResult
 from legion.worker import run_worker
 from legion.worktree import check_worktree, clean_worktree, create_worktree_job, extract_patch
@@ -202,6 +205,90 @@ def _build_parser() -> argparse.ArgumentParser:
     p_route.add_argument(
         "--dry-run", action="store_true", default=False, help="Evaluate without acquiring a lease"
     )
+    p_route.add_argument("--profile", default=None, help="Named operating profile from config.toml")
+    p_route.add_argument(
+        "--explain",
+        action="store_true",
+        default=False,
+        help="Side-effect-free routing policy explanation (no quota poll or lease acquisition)",
+    )
+    p_route.add_argument(
+        "--author-model", default=None, help="Author canonical model ID for review provenance"
+    )
+    p_route.add_argument(
+        "--author-dispatch-id", default=None, help="Verified author dispatch ID for review provenance"
+    )
+
+    p_install = sub.add_parser(
+        "install", parents=[sub_common], help="Discover adapters and initialize/reconcile config.toml"
+    )
+    p_install.add_argument("--non-interactive", action="store_true", default=False)
+    p_install.add_argument("--approve-detected", action="store_true", default=False)
+    p_install.add_argument("--approve-provider", action="append", default=[])
+    p_install.add_argument("--approve-model", action="append", default=[])
+    p_install.add_argument("--dry-run", action="store_true", default=False)
+
+    p_adapters = sub.add_parser("adapters", parents=[sub_common], help="Inspect or toggle supported adapters")
+    adapters_sub = p_adapters.add_subparsers(dest="adapters_action", required=True)
+    adapters_sub.add_parser("list", parents=[sub_common], help="List supported adapters and detection state")
+    p_ad_en = adapters_sub.add_parser("enable", parents=[sub_common], help="Enable an adapter")
+    p_ad_en.add_argument("name")
+    p_ad_en.add_argument("--modes", default=None, help="Comma-separated modes (implement,review)")
+    p_ad_dis = adapters_sub.add_parser("disable", parents=[sub_common], help="Disable an adapter")
+    p_ad_dis.add_argument("name")
+
+    p_profiles = sub.add_parser("profiles", parents=[sub_common], help="Inspect named operating profiles")
+    profiles_sub = p_profiles.add_subparsers(dest="profiles_action", required=True)
+    profiles_sub.add_parser("list", parents=[sub_common], help="List configured profiles")
+    p_prof_show = profiles_sub.add_parser("show", parents=[sub_common], help="Show profile details")
+    p_prof_show.add_argument("name")
+
+    sub.add_parser("doctor", parents=[sub_common], help="Run redacted configuration and adapter diagnostics")
+    p_cfg = sub.add_parser("config", parents=[sub_common], help="Inspect Legion configuration paths")
+    cfg_sub = p_cfg.add_subparsers(dest="config_action", required=True)
+    cfg_sub.add_parser("path", parents=[sub_common], help="Print active config.toml path")
+
+    sub.add_parser("sessions", parents=[sub_common], help="Show active leases, dispatches, and cooldowns")
+
+    p_sens = sub.add_parser(
+        "sensitivity", parents=[sub_common], help="Human-confirmed sensitivity operations"
+    )
+    sens_sub = p_sens.add_subparsers(dest="sensitivity_action", required=True)
+    p_reclass = sens_sub.add_parser(
+        "reclassify", parents=[sub_common], help="Reclassify campaign sensitivity"
+    )
+    p_reclass.add_argument("--campaign", required=True)
+    p_reclass.add_argument("--from", dest="from_tier", choices=[s.value for s in Sensitivity], required=True)
+    p_reclass.add_argument("--to", dest="to_tier", choices=[s.value for s in Sensitivity], required=True)
+    p_reclass.add_argument("--reason", required=True)
+    p_reclass.add_argument("--scope", type=Path, action="append", default=[])
+
+    p_auth = sub.add_parser("authorize", parents=[sub_common], help="Scoped human authorization ceremonies")
+    auth_sub = p_auth.add_subparsers(dest="authorize_action", required=True)
+    p_egress = auth_sub.add_parser("egress", parents=[sub_common], help="Authorize scoped exceptional egress")
+    p_egress.add_argument("--task", required=True)
+    p_egress.add_argument("--deployment", required=True)
+    p_egress.add_argument("--provider", required=True)
+    p_egress.add_argument("--sensitivity", choices=[s.value for s in Sensitivity], required=True)
+    p_egress.add_argument("--scope", type=Path, action="append", required=True)
+    p_egress.add_argument("--reason", required=True)
+    p_egress.add_argument("--ttl-sec", type=int, default=1800)
+
+    p_fail = sub.add_parser(
+        "failures", parents=[sub_common], help="Inspect classified worker failure telemetry"
+    )
+    p_fail.add_argument("--min-count", type=int, default=1)
+    p_fail.add_argument(
+        "--export-sig", default=None, help="Export redacted Markdown issue brief for signature"
+    )
+
+    p_shim = sub.add_parser("shim", parents=[sub_common], help="Inspect or apply propose-only 3x shims")
+    shim_sub = p_shim.add_subparsers(dest="shim_action", required=True)
+    shim_sub.add_parser("list", parents=[sub_common], help="List actionable propose-only shim proposals")
+    p_shim_apply = shim_sub.add_parser(
+        "apply", parents=[sub_common], help="Apply a proposed shim by signature"
+    )
+    p_shim_apply.add_argument("signature")
 
     p_lease = sub.add_parser("lease", parents=[sub_common], help="Renew or cancel active in-flight leases")
     lease_sub = p_lease.add_subparsers(dest="lease_action", required=True)
@@ -420,6 +507,33 @@ def _render_route_text(decision: RouteDecision) -> None:
 
 
 def _run_route(service: LegionService, args: argparse.Namespace, default_ttl: int) -> int:
+    if getattr(args, "explain", False):
+        author_prov = None if args.author_provider == "none" else args.author_provider
+        trace = service.explain_route(
+            kind=TaskKind(args.kind),
+            sensitivity=Sensitivity(args.sensitivity),
+            assurance_tier=AssuranceTier(args.assurance_tier),
+            profile_name=args.profile,
+            author_model_raw=args.author_model,
+            author_dispatch_id=args.author_dispatch_id,
+            author_provider=author_prov,
+        )
+        if args.as_json:
+            _print_json(trace.to_dict())
+        else:
+            print(
+                f"Explain profile={trace.profile} ({trace.profile_fingerprint}) "
+                f"tier={trace.assurance_tier} kind={trace.kind} sensitivity={trace.sensitivity}"
+            )
+            print(
+                f"  selected={trace.selected_model or 'none'} "
+                f"adapter={trace.selected_adapter or 'none'} provider={trace.selected_provider or 'none'}"
+            )
+            for c in trace.candidates:
+                status = "ELIGIBLE" if c.eligible else f"REJECTED({','.join(c.rejection_reasons)})"
+                print(f"  - {c.adapter:<7} {c.model:<24} {status}")
+        return EXIT_OK if trace.selected_model is not None else EXIT_NO_ELIGIBLE_PROVIDER
+
     author = None if args.author_provider == "none" else Provider(args.author_provider)
     req = RouteRequest(
         campaign_id=args.campaign_id,
@@ -436,6 +550,9 @@ def _run_route(service: LegionService, args: argparse.Namespace, default_ttl: in
         lease_ttl_sec=args.lease_ttl if args.lease_ttl is not None else default_ttl,
         refresh=bool(args.refresh),
         dry_run=bool(args.dry_run),
+        profile=args.profile,
+        author_model=args.author_model,
+        author_dispatch_id=args.author_dispatch_id,
     )
     decision = service.route(req)
     if args.as_json:
@@ -858,6 +975,25 @@ def _run_worker(args: argparse.Namespace, clock: SystemClock) -> int:
             on_zero=args.on_zero,
         )
     else:
+        config = load_config(args.config)
+        if config.approvals.explicit or config.get_adapter(args.provider).configured:
+            from legion.routing.policy import check_adapter_and_model_policy
+
+            pol = check_adapter_and_model_policy(
+                config=config,
+                profile=config.get_profile(),
+                adapter_name=args.provider,
+                mode=args.mode,
+                raw_model=args.model,
+                sensitivity=Sensitivity.NONSENSITIVE,
+                assurance_tier=AssuranceTier.STANDARD,
+                kind=TaskKind.IMPLEMENTATION if args.mode == "implement" else TaskKind.CODE_REVIEW,
+                requires_shell=(args.mode == "implement"),
+            )
+            if not pol.eligible:
+                raise InvalidInputError(
+                    f"Direct worker run blocked by policy: {','.join(pol.rejection_reasons)}"
+                )
         result = run_worker(
             repo_root=args.repo,
             state_dir=state_dir,
@@ -965,9 +1101,200 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_worktree(args)
         if args.command == "worker":
             return _run_worker(args, clock)
+        if args.command == "config":
+            path = default_config_path(args.config)
+            if args.as_json:
+                _print_json({"config_path": str(path), "exists": path.is_file()})
+            else:
+                print(path)
+            return EXIT_OK
+        if args.command == "doctor":
+            diag = run_doctor(config_path=args.config)
+            if args.as_json:
+                _print_json(diag)
+            else:
+                print(f"Legion Doctor: ok={diag['ok']} config={diag['config_path']}")
+                for w in diag["warnings"]:
+                    print(f"  warning: {w}")
+                for iss in diag["issues"]:
+                    print(f"  issue: {iss}")
+            return EXIT_OK if diag["ok"] else EXIT_INVALID_INPUT
+        if args.command == "install":
+            res = run_install(
+                config_path=args.config,
+                non_interactive=bool(args.non_interactive),
+                approve_detected=bool(args.approve_detected),
+                approve_providers=args.approve_provider,
+                approve_models=args.approve_model,
+                dry_run=bool(args.dry_run),
+            )
+            if args.as_json:
+                _print_json(res.to_dict())
+            else:
+                print(f"Legion config: {res.config_path} (wrote={res.wrote_config})")
+                for a in res.adapters:
+                    modes_s = ",".join(a.enabled_modes) if a.enabled else "-"
+                    print(
+                        f"  {a.name:<7} detected={a.executable or 'Missing':<28} "
+                        f"enabled={'Yes' if a.enabled else 'No':<3} modes={modes_s}"
+                    )
+                for note in res.notes:
+                    print(f"  note: {note}")
+            return EXIT_OK
+        if args.command == "adapters":
+            if args.adapters_action == "list":
+                cfg_opt = load_config(args.config) if default_config_path(args.config).is_file() else None
+                states = discover_adapters(cfg_opt)
+                if args.as_json:
+                    _print_json({"adapters": [s.to_dict() for s in states]})
+                else:
+                    for s in states:
+                        print(
+                            f"  {s.name:<7} detected={s.executable or 'Missing':<28} "
+                            f"enabled={'Yes' if s.enabled else 'No':<3} modes={','.join(s.enabled_modes)}"
+                        )
+                return EXIT_OK
+            modes_list = (
+                [m.strip() for m in args.modes.split(",") if m.strip()]
+                if getattr(args, "modes", None)
+                else None
+            )
+            path = set_adapter_enabled(
+                adapter_name=args.name,
+                enabled=(args.adapters_action == "enable"),
+                modes=modes_list,
+                config_path=args.config,
+            )
+            if args.as_json:
+                _print_json(
+                    {
+                        "adapter": args.name,
+                        "enabled": args.adapters_action == "enable",
+                        "config_path": str(path),
+                    }
+                )
+            else:
+                print(f"Updated {args.name} -> enabled={args.adapters_action == 'enable'} in {path}")
+            return EXIT_OK
         config = load_config(args.config)
         state_dir = resolve_state_dir(args.state_dir)
+        if args.command == "profiles":
+            if args.profiles_action == "list":
+                payload = {
+                    "default_profile": config.default_profile,
+                    "profiles": [
+                        {"name": p.name, "description": p.description, "fingerprint": p.fingerprint()}
+                        for p in config.profiles.values()
+                    ],
+                }
+                if args.as_json:
+                    _print_json(payload)
+                else:
+                    for p in config.profiles.values():
+                        mark = "*" if p.name == config.default_profile else " "
+                        print(f" {mark} {p.name:<18} {p.fingerprint()}  {p.description}")
+                return EXIT_OK
+            prof = config.get_profile(args.name)
+            data = {**prof.to_dict(), "fingerprint": prof.fingerprint()}
+            if args.as_json:
+                _print_json(data)
+            else:
+                print(json.dumps(data, indent=2))
+            return EXIT_OK
+        if args.command == "sensitivity":
+            rec = reclassify_sensitivity(
+                state_dir=state_dir,
+                campaign_id=args.campaign,
+                previous=Sensitivity(args.from_tier),
+                target=Sensitivity(args.to_tier),
+                reason=args.reason,
+                scope_paths=args.scope,
+                clock=clock,
+            )
+            if args.as_json:
+                _print_json(rec.to_dict())
+            else:
+                print(
+                    f"Reclassified {rec.campaign_id}: {rec.previous_sensitivity.value} -> {rec.new_sensitivity.value} ({rec.auth_id})"
+                )
+            return EXIT_OK
+        if args.command == "authorize":
+            egress_rec = authorize_exceptional_egress(
+                state_dir=state_dir,
+                task_id=args.task,
+                deployment_id=args.deployment,
+                destination_provider=args.provider,
+                original_sensitivity=Sensitivity(args.sensitivity),
+                scope_paths=args.scope,
+                reason=args.reason,
+                ttl_sec=args.ttl_sec,
+                clock=clock,
+            )
+            if args.as_json:
+                _print_json(egress_rec.to_dict())
+            else:
+                print(
+                    f"Authorized egress {egress_rec.auth_id} -> {egress_rec.deployment_id} until {format_utc(egress_rec.expires_at_utc)}"
+                )
+            return EXIT_OK
+        if args.command == "failures":
+            if args.export_sig:
+                md = export_failure_report_markdown(state_dir, args.export_sig)
+                print(md)
+                return EXIT_OK
+            rows = summarize_failures(state_dir, min_count=args.min_count)
+            if args.as_json:
+                _print_json({"failures": rows})
+            else:
+                if not rows:
+                    print("No classified failures recorded.")
+                for r in rows:
+                    shim_tag = " [SHIM PROPOSED]" if r["shim_proposal"] else ""
+                    print(
+                        f"  {r['signature']} count={r['count']} {r['failure_class']} "
+                        f"{r['provider']}/{r['model']} ({r['mode']}){shim_tag}"
+                    )
+            return EXIT_OK
+        if args.command == "shim":
+            if args.shim_action == "list":
+                proposals = [
+                    r["shim_proposal"]
+                    for r in summarize_failures(state_dir, min_count=3)
+                    if r["shim_proposal"] is not None
+                ]
+                if args.as_json:
+                    _print_json({"proposals": proposals})
+                else:
+                    if not proposals:
+                        print("No actionable shim proposals (requires >= 3 occurrences).")
+                    for p in proposals:
+                        print(f"=== {p['signature']} ({p['failure_class']}, {p['occurrences']}x) ===")
+                        print(f"Rationale: {p['rationale']}")
+                        print(p["shim_toml"])
+                return EXIT_OK
+            applied_path = apply_proposed_shim(
+                state_dir=state_dir,
+                shims_dir=resolve_shims_dir(args.config),
+                signature=args.signature,
+            )
+            if args.as_json:
+                _print_json({"applied": True, "path": str(applied_path), "signature": args.signature})
+            else:
+                print(f"Applied shim {args.signature} -> {applied_path}")
+            return EXIT_OK
         service = LegionService(config=config, state_dir=state_dir, clock=clock)
+        if args.command == "sessions":
+            sess = service.list_sessions()
+            if args.as_json:
+                _print_json(sess)
+            else:
+                print(
+                    f"Active sessions @ {sess['as_of_utc']}: "
+                    f"leases={len(sess['active_leases'])}, "
+                    f"dispatches={len(sess['active_dispatches'])}, "
+                    f"cooldowns={len(sess['active_cooldowns'])}"
+                )
+            return EXIT_OK
         if args.command == "quota":
             return _run_quota(service, args)
         if args.command == "record":

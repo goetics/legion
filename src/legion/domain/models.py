@@ -418,6 +418,10 @@ class RouteRequest:
     lease_ttl_sec: int = 1800
     refresh: bool = False
     dry_run: bool = False
+    profile: str | None = None
+    author_model: str | None = None
+    author_dispatch_id: str | None = None
+    requires_shell: bool | None = None
 
 
 @dataclass(frozen=True)

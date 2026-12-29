@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from legion.config import LegionConfig
 from legion.domain.errors import ExecPolicyError, InvalidInputError, StorageError
@@ -127,6 +128,15 @@ CREATE TABLE IF NOT EXISTS dispatches (
 );
 
 CREATE INDEX IF NOT EXISTS idx_dispatches_lease_id ON dispatches(lease_id);
+
+CREATE TABLE IF NOT EXISTS provider_cooldowns (
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    cooldown_until_utc TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    hit_count INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (provider, model)
+);
 """
 
 
@@ -1048,3 +1058,209 @@ class CoordStore:
             if updated_row is None:
                 raise StorageError(f"Dispatch not found during finish: {dispatch_id!r}")
             return self._row_to_dispatch(updated_row)
+
+    def admit_prime_dispatch_atomically(
+        self,
+        *,
+        request: RouteRequest,
+        resolution: ModelResolution,
+        max_concurrent_sessions: int,
+        clock: Clock,
+        stale_dispatch_sec: int = 3600,
+    ) -> tuple[str | None, bool, str | None]:
+        """Atomically check replay, cooldown, active capacity (expiring abandoned rows), and admit PRIME."""
+        now_utc = clock.now_utc()
+        fingerprint = compute_request_fingerprint(request, est_tokens=0, req_5h_bps=0, req_wk_bps=0)
+        cutoff = format_utc(now_utc - timedelta(seconds=max(60, stale_dispatch_sec)))
+
+        with self._write_tx() as conn:
+            # 1. Replay check FIRST so saturated capacity never breaks idempotent replay.
+            existing = conn.execute(
+                """
+                SELECT * FROM dispatches
+                WHERE campaign_id = ? AND task_id = ? AND attempt_id = ?
+                """,
+                (request.campaign_id, request.task_id, request.attempt_id),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    existing["provider"] == resolution.provider.value
+                    and existing["request_fingerprint"] == fingerprint
+                ):
+                    return str(existing["dispatch_id"]), True, None
+                raise InvalidInputError(
+                    "Attempt already routed with different parameters "
+                    f"({request.campaign_id}/{request.task_id}/{request.attempt_id})"
+                )
+
+            # 2. Expire abandoned PENDING/RUNNING PRIME dispatches older than stale_dispatch_sec.
+            conn.execute(
+                """
+                UPDATE dispatches
+                SET state = ?, finished_at_utc = ?
+                WHERE provider = ? AND state IN (?, ?) AND created_at_utc < ?
+                """,
+                (
+                    DispatchState.TIMED_OUT.value,
+                    format_utc(now_utc),
+                    Provider.PRIME.value,
+                    DispatchState.PENDING.value,
+                    DispatchState.RUNNING.value,
+                    cutoff,
+                ),
+            )
+
+            # 3. Check active cooldown inside the same transaction.
+            cd_row = conn.execute(
+                "SELECT * FROM provider_cooldowns WHERE provider = ? ORDER BY cooldown_until_utc DESC LIMIT 1",
+                ("prime-intellect",),
+            ).fetchone()
+            if cd_row is not None:
+                until = parse_utc(str(cd_row["cooldown_until_utc"]))
+                if now_utc < until:
+                    rem = round((until - now_utc).total_seconds(), 1)
+                    return None, False, f"PRIME_RATE_LIMITED: cooling down for {rem}s; falling back"
+
+            # 4. Check concurrency cap inside the same transaction.
+            cnt_row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM dispatches WHERE provider = ? AND state IN (?, ?)",
+                (Provider.PRIME.value, DispatchState.PENDING.value, DispatchState.RUNNING.value),
+            ).fetchone()
+            active = int(cnt_row["cnt"]) if cnt_row is not None else 0
+            if active >= max_concurrent_sessions:
+                return (
+                    None,
+                    False,
+                    f"PRIME_CONCURRENCY_SATURATED: {active}/{max_concurrent_sessions} active sessions; falling back",
+                )
+
+            if request.dry_run:
+                return None, False, None
+
+            dispatch_id = f"disp_{uuid.uuid4().hex[:16]}"
+            conn.execute(
+                """
+                INSERT INTO dispatches (
+                    dispatch_id, lease_id, campaign_id, task_id, attempt_id,
+                    kind, provider, model, harness_alias, role, effort,
+                    state, created_at_utc, request_fingerprint
+                ) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    dispatch_id,
+                    request.campaign_id,
+                    request.task_id,
+                    request.attempt_id,
+                    request.kind.value,
+                    resolution.provider.value,
+                    resolution.model,
+                    resolution.harness_alias,
+                    resolution.role,
+                    resolution.effort,
+                    DispatchState.PENDING.value,
+                    format_utc(now_utc),
+                    fingerprint,
+                ),
+            )
+            return dispatch_id, False, None
+
+    def record_provider_cooldown(
+        self,
+        *,
+        provider: str,
+        model: str,
+        cooldown_sec: int,
+        reason: str,
+        now_utc: datetime,
+    ) -> datetime:
+        until = now_utc + timedelta(seconds=max(1, cooldown_sec))
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO provider_cooldowns (provider, model, cooldown_until_utc, reason, hit_count)
+                VALUES (?, ?, ?, ?, 1)
+                ON CONFLICT(provider, model) DO UPDATE SET
+                    cooldown_until_utc = excluded.cooldown_until_utc,
+                    reason = excluded.reason,
+                    hit_count = provider_cooldowns.hit_count + 1
+                """,
+                (provider, model, format_utc(until), reason),
+            )
+        return until
+
+    def get_active_cooldown(
+        self,
+        *,
+        provider: str,
+        model: str | None = None,
+        now_utc: datetime,
+    ) -> dict[str, object] | None:
+        with self._connect() as conn:
+            if model is not None:
+                row = conn.execute(
+                    "SELECT * FROM provider_cooldowns WHERE provider = ? AND model = ?",
+                    (provider, model),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT * FROM provider_cooldowns WHERE provider = ? ORDER BY cooldown_until_utc DESC LIMIT 1",
+                    (provider,),
+                ).fetchone()
+        if row is None:
+            return None
+        until = parse_utc(str(row["cooldown_until_utc"]))
+        if now_utc >= until:
+            return None
+        return {
+            "provider": str(row["provider"]),
+            "model": str(row["model"]),
+            "cooldown_until_utc": str(row["cooldown_until_utc"]),
+            "remaining_sec": round((until - now_utc).total_seconds(), 1),
+            "reason": str(row["reason"]),
+            "hit_count": int(row["hit_count"]),
+        }
+
+    def count_active_dispatches(self, provider: Provider, now_utc: datetime) -> int:
+        with self._write_tx() as conn:
+            self._expire_overdue_leases_tx(conn, now_utc)
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM dispatches WHERE provider = ? AND state IN (?, ?)",
+                (provider.value, DispatchState.PENDING.value, DispatchState.RUNNING.value),
+            ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def list_active_sessions(self, now_utc: datetime) -> dict[str, Any]:
+        with self._write_tx() as conn:
+            self._expire_overdue_leases_tx(conn, now_utc)
+            lease_rows = conn.execute(
+                "SELECT * FROM leases WHERE state IN (?, ?) ORDER BY created_at_utc DESC",
+                (LeaseState.ACTIVE.value, LeaseState.PENDING_POLL_RELEASE.value),
+            ).fetchall()
+            disp_rows = conn.execute(
+                "SELECT * FROM dispatches WHERE state IN (?, ?) ORDER BY created_at_utc DESC",
+                (DispatchState.PENDING.value, DispatchState.RUNNING.value),
+            ).fetchall()
+            cd_rows = conn.execute(
+                "SELECT * FROM provider_cooldowns ORDER BY cooldown_until_utc DESC"
+            ).fetchall()
+
+        active_cooldowns = []
+        for row in cd_rows:
+            until = parse_utc(str(row["cooldown_until_utc"]))
+            if now_utc < until:
+                active_cooldowns.append(
+                    {
+                        "provider": str(row["provider"]),
+                        "model": str(row["model"]),
+                        "cooldown_until_utc": str(row["cooldown_until_utc"]),
+                        "remaining_sec": round((until - now_utc).total_seconds(), 1),
+                        "reason": str(row["reason"]),
+                        "hit_count": int(row["hit_count"]),
+                    }
+                )
+        return {
+            "as_of_utc": format_utc(now_utc),
+            "active_leases": [self._row_to_lease(r).to_dict() for r in lease_rows],
+            "active_dispatches": [self._row_to_dispatch(r).to_dict() for r in disp_rows],
+            "active_cooldowns": active_cooldowns,
+        }
