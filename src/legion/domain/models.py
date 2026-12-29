@@ -20,6 +20,7 @@ class Provider(StrEnum):
     OPENAI = "openai"
     PRIME = "prime"
     LOCAL = "local"
+    ANTHROPIC = "anthropic"
 
 
 class QuotaProvider(StrEnum):

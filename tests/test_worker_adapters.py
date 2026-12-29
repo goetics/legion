@@ -124,6 +124,54 @@ def test_codex_and_agy_commands(tmp_path: Path, mode: str, sandbox: str, agy_mod
     assert agy.stdin_text is None
 
 
+@pytest.mark.parametrize(
+    ("mode", "tools", "permission_mode"),
+    [("implement", "Bash,Read,Edit,Write,Glob,Grep", "acceptEdits"), ("review", "Read,Glob,Grep", "dontAsk")],
+)
+def test_claude_command(tmp_path: Path, mode: str, tools: str, permission_mode: str) -> None:
+    spec = build_worker_command(
+        "claude",
+        mode=mode,
+        prompt="task",
+        report_path=tmp_path / "report",
+        model="model",
+        effort="high",
+        max_turns=3,
+    )
+    argv = list(spec.argv)
+    if mode == "implement":
+        at = argv.index("--settings")
+        assert json.loads(argv[at + 1])["sandbox"] == {
+            "enabled": True,
+            "failIfUnavailable": True,
+            "autoAllowBashIfSandboxed": True,
+            "allowUnsandboxedCommands": False,
+        }
+        del argv[at : at + 2]
+    assert argv == [
+        "claude",
+        "--print",
+        "--output-format",
+        "json",
+        "--no-session-persistence",
+        "--safe-mode",
+        "--tools",
+        tools,
+        "--permission-mode",
+        permission_mode,
+        "--permission-prompts",
+        "none",
+        "--max-turns",
+        "3",
+        "--model",
+        "model",
+        "--effort",
+        "high",
+    ]
+    assert spec.env == {"LEGION_WORKER_ACTIVE": "1"}
+    assert spec.stdin_text == "task"
+
+
 @pytest.mark.parametrize("marker", ["LEGION_WORKER_ACTIVE", "GEMINI_CODEX_WORKER", "LEGION_AGY_WORKER"])
 def test_nested_worker(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, marker: str) -> None:
     monkeypatch.setenv(marker, "1")
@@ -187,7 +235,8 @@ def _cli(repo: Path, provider: str, mode: str = "implement") -> list[str]:
 
 
 @pytest.mark.parametrize(
-    ("provider", "binary"), [("codex", "codex"), ("agy", "agy"), ("prime", "prime-agent")]
+    ("provider", "binary"),
+    [("codex", "codex"), ("agy", "agy"), ("prime", "prime-agent"), ("claude", "claude")],
 )
 def test_owned_edit(repo: Path, capsys: pytest.CaptureFixture[str], provider: str, binary: str) -> None:
     _fake(
@@ -202,6 +251,8 @@ if args[-1] == "-":
 elif args[-1].startswith("--print="):
     assert os.environ["LEGION_AGY_WORKER"] == "1"
     prompt = args[-1].removeprefix("--print=")
+elif "--safe-mode" in args:
+    prompt = sys.stdin.read()
 else:
     assert os.environ["RLM_MAX_DEPTH"] == "0"
     assert "--mode" in args and args[args.index("--mode") + 1] == "json"
@@ -587,3 +638,78 @@ def test_worker_run_dispatch_provider_mismatch(repo: Path, capsys: pytest.Captur
     _fake(repo, "codex", "print('ok')\n")
     rc = main([*_cli(repo, "codex"), "--dispatch-id", dispatch_id])
     assert rc == EXIT_INVALID_INPUT
+
+
+def _claude_result(**fields: object) -> str:
+    return json.dumps({"type": "result", "subtype": "success", "is_error": False, **fields})
+
+
+def test_parse_claude_output() -> None:
+    from legion.worker import parse_worker_output
+
+    usage = {
+        "input_tokens": 10,
+        "cache_creation_input_tokens": 200,
+        "cache_read_input_tokens": 790,
+        "output_tokens": 50,
+        "output_tokens_details": {"thinking_tokens": 20},
+    }
+    parsed = parse_worker_output("claude", _claude_result(result="Done", usage=usage, total_cost_usd=0.01))
+    assert parsed.report_text == "Done"
+    assert parsed.usage is not None
+    assert parsed.usage.to_dict() == {
+        "input_tokens": 1000,
+        "cached_input_tokens": 790,
+        "output_tokens": 50,
+        "reasoning_tokens": 20,
+        "total_tokens": 1050,
+        "cost_usd": 0.01,
+    }
+
+    # A run that stops at the turn limit has usage but no result text.
+    stopped = parse_worker_output(
+        "claude", _claude_result(subtype="error_max_turns", is_error=True, usage=usage)
+    )
+    assert stopped.report_text == "Claude stopped without a report: error_max_turns"
+    assert stopped.usage is not None
+    assert stopped.usage.total_tokens == 1050
+
+    no_usage = parse_worker_output("claude", _claude_result(result="Done"))
+    assert no_usage.report_text == "Done"
+    assert no_usage.usage is None
+    assert parse_worker_output("claude", "not json").usage is None
+
+
+def test_claude_usage_can_be_recorded_and_reported(repo: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    payload = _claude_result(
+        result="Reviewed",
+        usage={"input_tokens": 100, "cache_read_input_tokens": 300, "output_tokens": 40},
+        total_cost_usd=0.02,
+    )
+    _fake(repo, "claude", f"print({payload!r})\n")
+    assert main(_cli(repo, "claude", "review")) == EXIT_OK
+    result = json.loads(capsys.readouterr().out)
+    assert Path(result["report_path"]).read_text() == "Reviewed"
+    usage = json.loads((Path(result["job_dir"]) / "usage.json").read_text())
+    state = ["--state-dir", str(repo.parent / "state"), "--json"]
+    ids = ["--campaign-id", "c", "--task-id", "t", "--attempt-id", "a", "--kind", "CODE_REVIEW"]
+    tokens = [
+        arg
+        for key in ("input_tokens", "cached_input_tokens", "output_tokens", "total_tokens", "cost_usd")
+        for arg in (f"--{key.replace('_', '-')}", str(usage[key]))
+    ]
+    attempt = ["--provider", "anthropic", "--model", "anthropic/claude", "--outcome", "ACCEPTED"]
+    assert main(["record", "--event", "attempt", *ids, *attempt, *tokens, *state]) == EXIT_OK
+    capsys.readouterr()
+    assert main(["report", "--provider", "anthropic", *state]) == EXIT_OK
+    report = capsys.readouterr().out
+    assert '"cache_hit_rate": 0.75' in report
+    assert '"total_tokens": 440' in report
+
+
+def test_routing_never_resolves_to_anthropic() -> None:
+    from legion.config import LegionConfig
+    from legion.domain.models import AssuranceTier, Provider, TaskKind
+
+    with pytest.raises(InvalidInputError, match="does not select anthropic"):
+        LegionConfig().resolve_model(Provider.ANTHROPIC, TaskKind.IMPLEMENTATION, AssuranceTier.STANDARD)

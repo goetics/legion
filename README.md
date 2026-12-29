@@ -72,6 +72,18 @@ legion record --event task --campaign-id my-camp --task-id slice-01 \
 legion report --since 14d --json
 ```
 
+### Claude workers
+
+`legion worker run --provider claude` runs one Claude Code job and saves its token use to `usage.json` in the job directory:
+
+```bash
+legion worker run --provider claude --mode review --repo . --task-file task.md --json
+```
+
+- **Isolation:** implement jobs run Bash inside Claude Code's sandbox and refuse to start without it. Review jobs only get tools that read. Both skip the user's and the project's Claude customizations, including `CLAUDE.md`, so put any rules the worker needs in the task.
+- **Routing:** `legion route` doesn't select Claude or poll its quota, so `--dispatch-id` doesn't apply. To include a run in `legion report`, pass its token counts to `legion record --event attempt --provider anthropic`.
+- **Cost:** `cost_usd` is Claude Code's estimate at API prices, not what a subscription is billed.
+
 Exit codes: `0` success, `2` invalid input/config/policy, `3` no eligible provider (hard constraints / review deadlock), `4` quota unavailable, `5` storage/query error, `6` worker execution failed/timed out/interrupted.
 
 ## Development

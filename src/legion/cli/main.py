@@ -322,7 +322,7 @@ def _build_parser() -> argparse.ArgumentParser:
     worker = sub.add_parser("worker", parents=[sub_common], help="Run a provider worker")
     worker_actions = worker.add_subparsers(dest="worker_action", required=True)
     run = worker_actions.add_parser("run", parents=[sub_common])
-    run.add_argument("--provider", choices=["prime", "codex", "agy"], required=True)
+    run.add_argument("--provider", choices=["prime", "codex", "agy", "claude"], required=True)
     run.add_argument("--mode", choices=["implement", "review"], required=True)
     run.add_argument("--repo", type=Path, required=True)
     run.add_argument("--dispatch-id", default=None, help="Dispatch ID returned by `legion route`")

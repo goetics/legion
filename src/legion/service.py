@@ -53,6 +53,7 @@ _WORKER_PROVIDER_MAP: dict[WorkerProvider, tuple[Provider, str]] = {
     "prime": (Provider.PRIME, "prime-agent"),
     "codex": (Provider.OPENAI, "codex"),
     "agy": (Provider.GOOGLE, "agy"),
+    "claude": (Provider.ANTHROPIC, "claude"),
 }
 
 

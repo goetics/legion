@@ -176,6 +176,42 @@ def _parse_agy_output(stdout_text: str) -> ParsedWorkerOutput:
     return ParsedWorkerOutput(usage=usage if usage.has_tokens else None, report_text=report_text)
 
 
+def _parse_claude_output(stdout_text: str) -> ParsedWorkerOutput:
+    payload = next(
+        (obj for obj in reversed(_iter_json_objects(stdout_text)) if obj.get("type") == "result"), None
+    )
+    if payload is None:
+        return ParsedWorkerOutput(usage=None, report_text=None)
+
+    raw_result = payload.get("result")
+    report_text = raw_result if isinstance(raw_result, str) and raw_result else None
+    if report_text is None and payload.get("is_error") is True:
+        report_text = f"Claude stopped without a report: {payload.get('subtype')}"
+    raw_usage = payload.get("usage")
+    if not isinstance(raw_usage, dict):
+        return ParsedWorkerOutput(usage=None, report_text=report_text)
+
+    # Claude counts cache reads and writes apart from input_tokens. Codex includes them, and
+    # cache_hit_rate divides cached by input, so fold them in here.
+    uncached = _opt_non_neg_int(raw_usage.get("input_tokens"))
+    cached = _opt_non_neg_int(raw_usage.get("cache_read_input_tokens"))
+    cache_write = _opt_non_neg_int(raw_usage.get("cache_creation_input_tokens"))
+    inp = _add_opt_int(_add_opt_int(uncached, cached), cache_write)
+    out = _opt_non_neg_int(raw_usage.get("output_tokens"))
+    details = raw_usage.get("output_tokens_details")
+    usage = WorkerUsage(
+        input_tokens=inp,
+        cached_input_tokens=cached,
+        output_tokens=out,
+        reasoning_tokens=_opt_non_neg_int(details.get("thinking_tokens"))
+        if isinstance(details, dict)
+        else None,
+        total_tokens=inp + out if inp is not None and out is not None else None,
+        cost_usd=_opt_non_neg_float(payload.get("total_cost_usd")),
+    )
+    return ParsedWorkerOutput(usage=usage if usage.has_tokens else None, report_text=report_text)
+
+
 def _extract_prime_text(message: dict[str, Any]) -> str | None:
     content = message.get("content")
     if not isinstance(content, list):
@@ -277,4 +313,6 @@ def parse_worker_output(provider: WorkerProvider, stdout_text: str) -> ParsedWor
         return _parse_agy_output(stdout_text)
     if provider == "prime":
         return _parse_prime_output(stdout_text)
+    if provider == "claude":
+        return _parse_claude_output(stdout_text)
     return ParsedWorkerOutput(usage=None, report_text=None)
