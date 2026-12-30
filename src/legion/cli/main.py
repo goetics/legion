@@ -55,6 +55,7 @@ from legion.shims import apply_proposed_shim, export_failure_report_markdown, su
 from legion.telemetry.reporter import ReportResult
 from legion.worker import run_worker
 from legion.worker.capabilities import load_active_shims
+from legion.worker.evidence import ReviewEvidence
 from legion.worktree import check_worktree, clean_worktree, create_worktree_job, extract_patch
 
 
@@ -486,6 +487,20 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--max-turns", type=int)
     run.add_argument("--timeout-sec", type=float)
     run.add_argument("--task-file", type=Path)
+    run.add_argument(
+        "--attach-screenshot",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Review only: repo-relative PNG (up to four, 10 MiB each)",
+    )
+    run.add_argument(
+        "--attach-gate-json",
+        action="append",
+        default=[],
+        metavar="PATH",
+        help="Review only: repo-relative Gate G1 JSON (one, 1 MiB)",
+    )
     run.add_argument("--strict-ignored", action="store_true")
     run.add_argument("--strict-suppressions", action="store_true")
 
@@ -999,6 +1014,9 @@ def _run_worker(args: argparse.Namespace, clock: SystemClock) -> int:
     except (OSError, UnicodeError) as exc:
         raise InvalidInputError(f"Cannot read worker task: {exc}") from exc
 
+    if len(args.attach_gate_json) > 1:
+        raise InvalidInputError("Only one Gate G1 report is supported")
+    evidence = ReviewEvidence(tuple(args.attach_screenshot), next(iter(args.attach_gate_json), None))
     state_dir = resolve_state_dir(args.state_dir)
     if args.dispatch_id is not None or args.lease_id is not None:
         config = load_config(args.config)
@@ -1010,6 +1028,7 @@ def _run_worker(args: argparse.Namespace, clock: SystemClock) -> int:
             provider=args.provider,
             mode=args.mode,
             task=task,
+            evidence=evidence,
             dispatch_id=args.dispatch_id,
             lease_id=args.lease_id,
             owned_paths=args.owned,
@@ -1054,6 +1073,7 @@ def _run_worker(args: argparse.Namespace, clock: SystemClock) -> int:
             provider=args.provider,
             mode=args.mode,
             task=task,
+            evidence=evidence,
             owned_paths=args.owned,
             locked_test_paths=args.locked_test,
             model=args.model,

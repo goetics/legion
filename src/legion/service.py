@@ -67,6 +67,7 @@ from legion.telemetry.reporter import ReportResult, generate_report, parse_since
 from legion.worker.adapters import WorkerMode, WorkerProvider
 from legion.worker.capabilities import ShimOverlay, load_active_shims
 from legion.worker.diagnostics import FailureClass, append_failure_event, classify_worker_failure
+from legion.worker.evidence import NO_EVIDENCE, ReviewEvidence
 from legion.worker.runner import WorkerRunResult, run_worker
 
 _MAX_ERROR_DIAGNOSTIC_BYTES = 512
@@ -1129,6 +1130,7 @@ class LegionService:
         provider: WorkerProvider,
         mode: WorkerMode,
         task: str,
+        evidence: ReviewEvidence = NO_EVIDENCE,
         dispatch_id: str | None = None,
         lease_id: str | None = None,
         owned_paths: Sequence[str] = (),
@@ -1172,6 +1174,7 @@ class LegionService:
         shims = self._revalidate(existing, provider)
         binary_name = Path(self._config.get_adapter(provider).executable or binary_name).name
         allowed_bins = self._config.exec_allowed_binaries.get(existing.provider, ())
+        evidence.validate(repo_root, mode)
         claimed_disp, lease_rec = self._store.claim_dispatch_for_exec(
             dispatch_id=dispatch_id,
             lease_id=lease_id,
@@ -1220,6 +1223,7 @@ class LegionService:
                 provider=provider,
                 mode=mode,
                 task=task,
+                evidence=evidence,
                 owned_paths=owned_paths,
                 locked_test_paths=locked_test_paths,
                 model=resolved_model,

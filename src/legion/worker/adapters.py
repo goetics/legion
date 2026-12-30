@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 from legion.domain.errors import InvalidInputError
+from legion.worker.evidence import NO_EVIDENCE, ReviewEvidence
 
 WorkerProvider = Literal["prime", "codex", "agy", "claude"]
 WorkerMode = Literal["implement", "review"]
@@ -42,6 +43,7 @@ def build_worker_prompt(
     owned_paths: Sequence[str] = (),
     locked_test_paths: Sequence[str] = (),
     provider: WorkerProvider | None = None,
+    evidence: ReviewEvidence = NO_EVIDENCE,
     prompt_guards: Sequence[str] = (),
 ) -> str:
     task = task.strip()
@@ -63,12 +65,26 @@ def build_worker_prompt(
     else:
         raise InvalidInputError(f"Unsupported worker mode: {mode}")
     guards = list(prompt_guards)
+    instructions = evidence.instructions()
+    if instructions and mode != "review":
+        raise InvalidInputError("Attachments require review mode")
     if provider == "agy" and mode == "review":
         git_guard = (
             "Do not read or access .git/* paths (including .git/HEAD); inspect tracked source files only."
         )
         if git_guard not in guards:
             guards.append(git_guard)
+        if instructions:
+            # Keep the existing .git restriction, including on older installed shims.
+            guards[guards.index(git_guard)] = (
+                "Do not read or access .git/* paths (including .git/HEAD). "
+                "Inspect only tracked source files and the review evidence listed below."
+            )
+        shell_guard = "Read-only headless environment. Never use Bash, shell commands or terminal tools."
+        if shell_guard not in guards:
+            guards.append(shell_guard)
+    if instructions:
+        guards.append(instructions)
     if guards:
         preamble = preamble + "\n" + "\n".join(guards)
     return f"{preamble}\n\n{task}"
@@ -80,12 +96,15 @@ def build_worker_command(
     mode: WorkerMode,
     prompt: str,
     report_path: Path,
+    evidence: ReviewEvidence = NO_EVIDENCE,
     model: str | None = None,
     effort: str | None = None,
     gate_cmd: str | None = None,
     max_turns: int = 15,
     timeout_sec: float | None = None,
 ) -> WorkerCommandSpec:
+    if evidence.paths and mode != "review":
+        raise InvalidInputError("Attachments require review mode")
     env = {"LEGION_WORKER_ACTIVE": "1"}
     stdin_text = None
     if provider == "prime":
@@ -110,6 +129,10 @@ def build_worker_command(
             argv.extend(["--model", model])
         if effort:
             argv.extend(["--effort", effort])
+        for image in evidence.screenshots:
+            argv.extend(["--image", image])
+        if evidence.screenshots:
+            argv.append("--")
         argv.append("-")
         env["GEMINI_CODEX_WORKER"] = "1"
         stdin_text = prompt

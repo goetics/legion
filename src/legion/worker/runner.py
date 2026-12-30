@@ -24,6 +24,7 @@ from legion.worker.adapters import (
     build_worker_prompt,
 )
 from legion.worker.capabilities import ShimOverlay, get_capabilities, resolve_effective_effort
+from legion.worker.evidence import NO_EVIDENCE, ReviewEvidence
 from legion.worker.usage import WorkerUsage, parse_worker_output
 from legion.worktree import WorktreeCheckResult, check_worktree, create_worktree_job
 from legion.worktree.guard import _head, _revision
@@ -118,6 +119,7 @@ def run_worker(
     mode: WorkerMode,
     task: str,
     *,
+    evidence: ReviewEvidence = NO_EVIDENCE,
     owned_paths: Sequence[str] = (),
     locked_test_paths: Sequence[str] = (),
     model: str | None = None,
@@ -147,6 +149,7 @@ def run_worker(
     effort, _ = resolve_effective_effort(provider, model, mode, effort, shims=shims)
     if max_turns < 1:
         raise InvalidInputError("max_turns must be at least 1")
+    evidence.validate(repo_root, mode)
     prompt = build_worker_prompt(
         task,
         mode=mode,
@@ -154,6 +157,7 @@ def run_worker(
         locked_test_paths=locked_test_paths,
         provider=provider,
         prompt_guards=caps.prompt_guards,
+        evidence=evidence,
     )
     if job_id is None:
         job_id = uuid.uuid4().hex
@@ -167,6 +171,7 @@ def run_worker(
         provider,
         mode=mode,
         prompt=prompt,
+        evidence=evidence,
         report_path=job_dir / "report.txt",
         model=model,
         effort=effort,
