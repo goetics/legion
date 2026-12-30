@@ -57,6 +57,7 @@ from legion.worker import run_worker
 from legion.worker.capabilities import load_active_shims
 from legion.worker.evidence import ReviewEvidence
 from legion.worktree import check_worktree, clean_worktree, create_worktree_job, extract_patch
+from legion.wt import create_wt, diff_wt, list_wt, probe_cow, teardown_wt
 
 
 class _LegionArgumentParser(argparse.ArgumentParser):
@@ -525,6 +526,78 @@ def _build_parser() -> argparse.ArgumentParser:
         if action == "patch":
             command.add_argument("--allow-advanced-head", action="store_true")
 
+    wt_parser = sub.add_parser(
+        "wt",
+        parents=[sub_common],
+        help="Manage same-mount parallel Git worktrees with CoW bootstrap",
+    )
+    wt_actions = wt_parser.add_subparsers(dest="wt_action", required=True)
+
+    wt_create = wt_actions.add_parser(
+        "create",
+        parents=[sub_common],
+        help="Create an isolated same-mount Git worktree",
+    )
+    wt_create.add_argument(
+        "--stamp", default=None, help="Explicit worktree stamp (auto-generated if omitted)"
+    )
+    wt_create.add_argument("--lease-id", default=None, help="SQLite lease ID to bind to this worktree")
+    wt_create.add_argument(
+        "--branch-prefix", default="agent", help="Branch prefix for the worktree branch (default: agent)"
+    )
+    wt_create.add_argument(
+        "--allow",
+        dest="allow_csv",
+        default=None,
+        help="Comma-separated allowlist of repo-relative paths to CoW-copy (overrides default + .wtallow)",
+    )
+    wt_create.add_argument(
+        "--no-sync", action="store_true", default=False, help="Skip automatic uv sync bootstrap"
+    )
+
+    wt_diff = wt_actions.add_parser(
+        "diff",
+        parents=[sub_common],
+        help="Emit binary diff (or --stat) of tracked + untracked changes without mutating index",
+    )
+    wt_diff.add_argument("stamp_or_path", help="Worktree stamp or directory path")
+    wt_diff.add_argument("--stat", action="store_true", default=False, help="Emit diffstat summary")
+
+    wt_teardown = wt_actions.add_parser(
+        "teardown",
+        parents=[sub_common],
+        help="Snapshot dirty state, reap orphan processes, remove worktree, and prune branch",
+    )
+    wt_teardown.add_argument("stamp_or_path", help="Worktree stamp or directory path")
+    wt_teardown.add_argument(
+        "--no-backup", action="store_true", default=False, help="Skip refs/wt-backup/<stamp> snapshot"
+    )
+    wt_teardown.add_argument(
+        "--delete-branch", action="store_true", default=False, help="Force-delete the worktree branch (-D)"
+    )
+    wt_teardown.add_argument(
+        "--prune-merged",
+        action="store_true",
+        default=False,
+        help="Delete worktree branch if merged or squash-merged into HEAD",
+    )
+    wt_teardown.add_argument(
+        "--force-locked", action="store_true", default=False, help="Override git worktree lock"
+    )
+
+    wt_actions.add_parser(
+        "list",
+        parents=[sub_common],
+        help="List active worktrees, SQLite lease status, dirty state, and backup refs",
+    )
+
+    wt_probe = wt_actions.add_parser(
+        "probe",
+        parents=[sub_common],
+        help="Probe filesystem CoW support and UV_CACHE_DIR same-mount parity",
+    )
+    wt_probe.add_argument("directory", nargs="?", type=Path, default=None, help="Directory to probe")
+
     return parser
 
 
@@ -670,6 +743,16 @@ def _render_report_text(report: ReportResult) -> None:
             f"    {w.provider:<7} reset={w.reset_wk_at} "
             f"peak={w.peak_used_wk_pct * 100:.1f}% burn={burn_str} "
             f"floor_{floor_pct:.0f}%_hit={hit} acc={w.accepted_tasks} burn/task={per_task}"
+        )
+    wt = report.worktrees
+    if wt.creates or wt.teardowns:
+        c_ms = f"{wt.avg_create_ms:.1f}ms" if wt.avg_create_ms is not None else "n/a"
+        t_ms = f"{wt.avg_teardown_ms:.1f}ms" if wt.avg_teardown_ms is not None else "n/a"
+        print(
+            f"  Worktrees (`legion wt`): creates={wt.creates} (cow={wt.cow_supported_creates}, "
+            f"uv_remap={wt.uv_cache_remapped_creates}, avg={c_ms}) "
+            f"teardowns={wt.teardowns} (backups={wt.backups_created}, "
+            f"branches_deleted={wt.branches_deleted}, reaped={wt.reaped_pids_total}, avg={t_ms})"
         )
 
 
@@ -1134,6 +1217,87 @@ def _run_worktree(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def _run_wt(args: argparse.Namespace) -> int:
+    state_dir = resolve_state_dir(args.state_dir)
+    if args.wt_action == "create":
+        res = create_wt(
+            stamp=args.stamp,
+            lease_id=args.lease_id,
+            branch_prefix=args.branch_prefix,
+            allow_csv=args.allow_csv,
+            no_sync=bool(args.no_sync),
+            state_dir=state_dir,
+        )
+        if args.as_json:
+            _print_json(res.to_dict())
+        else:
+            print(res.wt_dir)
+        return EXIT_OK
+
+    if args.wt_action == "diff":
+        raw = diff_wt(args.stamp_or_path, stat_only=bool(args.stat))
+        if hasattr(sys.stdout, "buffer"):
+            sys.stdout.buffer.write(raw)
+            sys.stdout.buffer.flush()
+        else:
+            sys.stdout.write(raw.decode("utf-8", errors="replace"))
+        return EXIT_OK
+
+    if args.wt_action == "teardown":
+        td = teardown_wt(
+            args.stamp_or_path,
+            no_backup=bool(args.no_backup),
+            delete_branch=bool(args.delete_branch),
+            prune_merged=bool(args.prune_merged),
+            force_locked=bool(args.force_locked),
+            state_dir=state_dir,
+        )
+        if args.as_json:
+            _print_json(td.to_dict())
+        else:
+            bkp = td.backup_ref or "none"
+            print(
+                f"Torn down {td.wt_dir} (backup={bkp}, reaped={len(td.reaped_pids)}, "
+                f"branch_deleted={td.branch_deleted})"
+            )
+        return EXIT_OK
+
+    if args.wt_action == "list":
+        listed = list_wt(state_dir=state_dir)
+        if args.as_json:
+            _print_json(listed.to_dict())
+        else:
+            for item in listed.worktrees:
+                flags: list[str] = []
+                if item.dirty:
+                    flags.append("dirty")
+                if item.locked:
+                    flags.append("locked")
+                if item.lease_id:
+                    flags.append(f"lease={item.lease_id}:{item.lease_state}")
+                flag_str = f" [{' '.join(flags)}]" if flags else ""
+                print(f"{item.path}  {item.branch or '(detached)'}{flag_str}")
+            if listed.backup_refs:
+                print("Backup refs:")
+                for ref in listed.backup_refs:
+                    print(f"  {ref}")
+        return EXIT_OK
+
+    if args.wt_action == "probe":
+        probe = probe_cow(args.directory)
+        if args.as_json:
+            _print_json({"schema_version": SCHEMA_VERSION, **probe.to_dict()})
+        else:
+            print(
+                f"dir={probe.directory} fs_dev={probe.fs_dev} "
+                f"mechanism={probe.mechanism} cow_supported={probe.cow_supported} "
+                f"uv_cache_dir={probe.uv_cache_dir} uv_cache_same_mount={probe.uv_cache_same_mount}"
+            )
+        return EXIT_OK
+
+    raise InvalidInputError(f"Unsupported wt action: {args.wt_action}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     has_separator = "--" in raw_argv
@@ -1173,6 +1337,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise InvalidInputError(f"Unexpected '--' passthrough command for subcommand {args.command!r}")
         if args.command == "worktree":
             return _run_worktree(args)
+        if args.command == "wt":
+            return _run_wt(args)
         if args.command == "worker":
             return _run_worker(args, clock)
         if args.command == "config":

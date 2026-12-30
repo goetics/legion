@@ -70,6 +70,10 @@ class TelemetryLogger:
     def quota_snapshots_path(self) -> Path:
         return self._dir / "quota_snapshots.jsonl"
 
+    @property
+    def worktrees_path(self) -> Path:
+        return self._dir / "worktrees.jsonl"
+
     def _append_bytes(self, path: Path, payload: bytes) -> None:
         try:
             self._dir.mkdir(parents=True, exist_ok=True)
@@ -111,3 +115,8 @@ class TelemetryLogger:
         payload = serialize_bounded_record(event.to_record(), max_bytes=self._max_record_bytes)
         self._append_bytes(self.tasks_path, payload)
         return self.tasks_path
+
+    def append_worktree_event(self, record: dict[str, Any]) -> Path:
+        payload = serialize_bounded_record(record, max_bytes=self._max_record_bytes)
+        self._append_bytes(self.worktrees_path, payload)
+        return self.worktrees_path

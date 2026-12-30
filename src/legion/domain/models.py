@@ -321,6 +321,9 @@ class LeaseRecord:
     completed_at_utc: datetime | None = None
     released_at_utc: datetime | None = None
     cancel_reason: str | None = None
+    worktree_path: str | None = None
+    worktree_branch: str | None = None
+    worktree_state: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -341,6 +344,9 @@ class LeaseRecord:
                 format_utc(self.released_at_utc) if self.released_at_utc is not None else None
             ),
             "cancel_reason": self.cancel_reason,
+            "worktree_path": self.worktree_path,
+            "worktree_branch": self.worktree_branch,
+            "worktree_state": self.worktree_state,
         }
 
 

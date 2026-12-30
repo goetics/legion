@@ -98,6 +98,9 @@ CREATE TABLE IF NOT EXISTS leases (
     released_at_utc TEXT,
     cancel_reason TEXT,
     request_fingerprint TEXT NOT NULL DEFAULT '',
+    worktree_path TEXT,
+    worktree_branch TEXT,
+    worktree_state TEXT,
     UNIQUE(campaign_id, task_id, attempt_id)
 );
 
@@ -308,6 +311,13 @@ class CoordStore:
                 cols = {r["name"] for r in conn.execute("PRAGMA table_info(leases)").fetchall()}
                 if "request_fingerprint" not in cols:
                     conn.execute("ALTER TABLE leases ADD COLUMN request_fingerprint TEXT NOT NULL DEFAULT ''")
+                for col_name, col_type in (
+                    ("worktree_path", "TEXT"),
+                    ("worktree_branch", "TEXT"),
+                    ("worktree_state", "TEXT"),
+                ):
+                    if col_name not in cols:
+                        conn.execute(f"ALTER TABLE leases ADD COLUMN {col_name} {col_type}")
                 disp_cols = {r["name"] for r in conn.execute("PRAGMA table_info(dispatches)").fetchall()}
                 for col_name, col_type in (
                     ("sensitivity", "TEXT"),
@@ -629,6 +639,7 @@ class CoordStore:
             return current
 
     def _row_to_lease(self, row: sqlite3.Row) -> LeaseRecord:
+        keys = set(row.keys())
         return LeaseRecord(
             lease_id=str(row["lease_id"]),
             campaign_id=str(row["campaign_id"]),
@@ -643,7 +654,84 @@ class CoordStore:
             completed_at_utc=parse_utc(row["completed_at_utc"]) if row["completed_at_utc"] else None,
             released_at_utc=parse_utc(row["released_at_utc"]) if row["released_at_utc"] else None,
             cancel_reason=str(row["cancel_reason"]) if row["cancel_reason"] is not None else None,
+            worktree_path=(
+                str(row["worktree_path"])
+                if "worktree_path" in keys and row["worktree_path"] is not None
+                else None
+            ),
+            worktree_branch=(
+                str(row["worktree_branch"])
+                if "worktree_branch" in keys and row["worktree_branch"] is not None
+                else None
+            ),
+            worktree_state=(
+                str(row["worktree_state"])
+                if "worktree_state" in keys and row["worktree_state"] is not None
+                else None
+            ),
         )
+
+    def bind_lease_worktree(
+        self,
+        lease_id: str,
+        *,
+        worktree_path: str,
+        branch: str,
+    ) -> LeaseRecord:
+        with self._write_tx() as conn:
+            row = conn.execute("SELECT * FROM leases WHERE lease_id = ?", (lease_id,)).fetchone()
+            if row is None:
+                raise InvalidInputError(f"Lease not found: {lease_id!r}")
+            conn.execute(
+                """
+                UPDATE leases
+                SET worktree_path = ?, worktree_branch = ?, worktree_state = ?
+                WHERE lease_id = ?
+                """,
+                (worktree_path, branch, "bound", lease_id),
+            )
+            updated = conn.execute("SELECT * FROM leases WHERE lease_id = ?", (lease_id,)).fetchone()
+            if updated is None:
+                raise StorageError(f"Lease vanished during worktree bind: {lease_id!r}")
+            return self._row_to_lease(updated)
+
+    def mark_lease_worktree_torn_down(
+        self,
+        *,
+        worktree_path: str | None = None,
+        lease_id: str | None = None,
+    ) -> LeaseRecord | None:
+        if worktree_path is None and lease_id is None:
+            return None
+        with self._write_tx() as conn:
+            if lease_id is not None:
+                row = conn.execute("SELECT * FROM leases WHERE lease_id = ?", (lease_id,)).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT * FROM leases
+                    WHERE worktree_path = ?
+                    ORDER BY created_at_utc DESC
+                    LIMIT 1
+                    """,
+                    (worktree_path,),
+                ).fetchone()
+            if row is None:
+                return None
+            target_id = str(row["lease_id"])
+            conn.execute(
+                "UPDATE leases SET worktree_state = ? WHERE lease_id = ?",
+                ("torn_down", target_id),
+            )
+            updated = conn.execute("SELECT * FROM leases WHERE lease_id = ?", (target_id,)).fetchone()
+            return self._row_to_lease(updated) if updated is not None else None
+
+    def list_worktree_leases(self) -> list[LeaseRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM leases WHERE worktree_path IS NOT NULL ORDER BY created_at_utc DESC"
+            ).fetchall()
+            return [self._row_to_lease(r) for r in rows]
 
     def _expire_overdue_leases_tx(self, conn: sqlite3.Connection, now_utc: datetime) -> int:
         # Crash-recovery TTL expiry applies to ACTIVE leases only; PENDING_POLL_RELEASE

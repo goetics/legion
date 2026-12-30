@@ -108,6 +108,32 @@ class WeeklyBurnMetrics:
 
 
 @dataclass(frozen=True)
+class WorktreeReportSummary:
+    creates: int = 0
+    teardowns: int = 0
+    cow_supported_creates: int = 0
+    uv_cache_remapped_creates: int = 0
+    backups_created: int = 0
+    branches_deleted: int = 0
+    reaped_pids_total: int = 0
+    avg_create_ms: float | None = None
+    avg_teardown_ms: float | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "creates": self.creates,
+            "teardowns": self.teardowns,
+            "cow_supported_creates": self.cow_supported_creates,
+            "uv_cache_remapped_creates": self.uv_cache_remapped_creates,
+            "backups_created": self.backups_created,
+            "branches_deleted": self.branches_deleted,
+            "reaped_pids_total": self.reaped_pids_total,
+            "avg_create_ms": self.avg_create_ms,
+            "avg_teardown_ms": self.avg_teardown_ms,
+        }
+
+
+@dataclass(frozen=True)
 class ReportResult:
     since_utc: datetime | None
     until_utc: datetime | None
@@ -119,6 +145,7 @@ class ReportResult:
     weekly_burn: tuple[WeeklyBurnMetrics, ...]
     total_tokens: int = 0
     total_cost_usd: float | None = None
+    worktrees: WorktreeReportSummary = WorktreeReportSummary()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -135,6 +162,7 @@ class ReportResult:
             "total_cost_usd": self.total_cost_usd,
             "by_slice": [s.to_dict() for s in self.by_slice],
             "weekly_burn": [w.to_dict() for w in self.weekly_burn],
+            "worktrees": self.worktrees.to_dict(),
         }
 
 
@@ -327,6 +355,85 @@ def _read_validated_snapshots(
     return rows, corrupt
 
 
+_WorktreeRow = tuple[
+    int,
+    str,
+    str,
+    str,
+    bool,
+    bool,
+    bool,
+    bool,
+    int,
+    float | None,
+]
+
+
+def _read_validated_worktree_events(path: Path) -> tuple[list[_WorktreeRow], int]:
+    """Return validated wt.create / wt.teardown event rows and corrupt record count."""
+    if not path.is_file():
+        return [], 0
+    rows: list[_WorktreeRow] = []
+    corrupt = 0
+    try:
+        with path.open("rb") as fh:
+            for line_no, raw_line in enumerate(fh, start=1):
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    corrupt += 1
+                    continue
+                if not isinstance(obj, dict):
+                    corrupt += 1
+                    continue
+                event_id = obj.get("event_id")
+                event_name = obj.get("event")
+                recorded_raw = obj.get("recorded_at_utc")
+                if not (
+                    isinstance(event_id, str)
+                    and event_id.strip()
+                    and isinstance(event_name, str)
+                    and event_name in {"wt.create", "wt.teardown"}
+                    and isinstance(recorded_raw, str)
+                ):
+                    corrupt += 1
+                    continue
+                try:
+                    norm_ts = format_utc(parse_utc(recorded_raw))
+                except InvalidInputError:
+                    corrupt += 1
+                    continue
+                cow_supported = obj.get("cow_supported") is True
+                uv_remapped = obj.get("uv_cache_remapped") is True
+                has_backup = isinstance(obj.get("backup_ref"), str) and bool(
+                    str(obj.get("backup_ref")).strip()
+                )
+                branch_deleted = obj.get("branch_deleted") is True
+                reaped_raw = obj.get("reaped_pids")
+                reaped_cnt = len(reaped_raw) if isinstance(reaped_raw, list) else 0
+                dur_ms = _opt_non_neg_float(obj.get("duration_ms"))
+                rows.append(
+                    (
+                        line_no,
+                        event_id,
+                        norm_ts,
+                        event_name,
+                        cow_supported,
+                        uv_remapped,
+                        has_backup,
+                        branch_deleted,
+                        reaped_cnt,
+                        dur_ms,
+                    )
+                )
+    except OSError as exc:
+        raise StorageError(f"Failed reading worktree telemetry log {path}: {exc}") from exc
+    return rows, corrupt
+
+
 def generate_report(
     telemetry_dir: Path,
     *,
@@ -344,7 +451,8 @@ def generate_report(
 
     attempts_rows, att_corrupt = _read_validated_attempts(telemetry_dir / "attempts.jsonl")
     snapshot_rows, snap_corrupt = _read_validated_snapshots(telemetry_dir / "quota_snapshots.jsonl")
-    corrupt_records = att_corrupt + snap_corrupt
+    wt_rows, wt_corrupt = _read_validated_worktree_events(telemetry_dir / "worktrees.jsonl")
+    corrupt_records = att_corrupt + snap_corrupt + wt_corrupt
     floor_used_bps = max(0, BPS_SCALE - reserve_floor_bps)
 
     conn: Any = None
@@ -400,6 +508,28 @@ def generate_report(
             conn.executemany(
                 "INSERT INTO raw_snapshots VALUES (?, ?, ?, ?, ?, ?, ?)",
                 snapshot_rows,
+            )
+
+        conn.execute(
+            """
+            CREATE TEMP TABLE raw_worktrees (
+                line_no BIGINT,
+                event_id VARCHAR,
+                recorded_at_utc VARCHAR,
+                event VARCHAR,
+                cow_supported BOOLEAN,
+                uv_cache_remapped BOOLEAN,
+                has_backup BOOLEAN,
+                branch_deleted BOOLEAN,
+                reaped_cnt BIGINT,
+                duration_ms DOUBLE
+            )
+            """
+        )
+        if wt_rows:
+            conn.executemany(
+                "INSERT INTO raw_worktrees VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                wt_rows,
             )
 
         since_str = format_utc(since_utc) if since_utc is not None else None
@@ -721,6 +851,63 @@ def generate_report(
                 )
             )
 
+        wt_agg = conn.execute(
+            """
+            WITH dedup_wt AS (
+                SELECT
+                    line_no,
+                    event_id,
+                    CAST(recorded_at_utc AS TIMESTAMPTZ) AS ts,
+                    event,
+                    cow_supported,
+                    uv_cache_remapped,
+                    has_backup,
+                    branch_deleted,
+                    reaped_cnt,
+                    duration_ms,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY event_id
+                        ORDER BY CAST(recorded_at_utc AS TIMESTAMPTZ) ASC, line_no ASC
+                    ) AS rn
+                FROM raw_worktrees
+            ),
+            filtered_wt AS (
+                SELECT *
+                FROM dedup_wt
+                WHERE rn = 1
+                  AND (? IS NULL OR ts >= CAST(? AS TIMESTAMPTZ))
+                  AND (? IS NULL OR ts < CAST(? AS TIMESTAMPTZ))
+            )
+            SELECT
+                COUNT(*) FILTER (WHERE event = 'wt.create') AS creates,
+                COUNT(*) FILTER (WHERE event = 'wt.teardown') AS teardowns,
+                COUNT(*) FILTER (WHERE event = 'wt.create' AND cow_supported) AS cow_creates,
+                COUNT(*) FILTER (WHERE event = 'wt.create' AND uv_cache_remapped) AS uv_remaps,
+                COUNT(*) FILTER (WHERE event = 'wt.teardown' AND has_backup) AS backups,
+                COUNT(*) FILTER (WHERE event = 'wt.teardown' AND branch_deleted) AS branch_deletes,
+                COALESCE(SUM(reaped_cnt) FILTER (WHERE event = 'wt.teardown'), 0) AS reaped_total,
+                AVG(duration_ms) FILTER (WHERE event = 'wt.create') AS avg_create_ms,
+                AVG(duration_ms) FILTER (WHERE event = 'wt.teardown') AS avg_teardown_ms
+            FROM filtered_wt
+            """,
+            [since_str, since_str, until_str, until_str],
+        ).fetchone()
+        wt_summary = WorktreeReportSummary(
+            creates=int(wt_agg[0]) if wt_agg is not None else 0,
+            teardowns=int(wt_agg[1]) if wt_agg is not None else 0,
+            cow_supported_creates=int(wt_agg[2]) if wt_agg is not None else 0,
+            uv_cache_remapped_creates=int(wt_agg[3]) if wt_agg is not None else 0,
+            backups_created=int(wt_agg[4]) if wt_agg is not None else 0,
+            branches_deleted=int(wt_agg[5]) if wt_agg is not None else 0,
+            reaped_pids_total=int(wt_agg[6]) if wt_agg is not None else 0,
+            avg_create_ms=round(float(wt_agg[7]), 2)
+            if wt_agg is not None and wt_agg[7] is not None
+            else None,
+            avg_teardown_ms=(
+                round(float(wt_agg[8]), 2) if wt_agg is not None and wt_agg[8] is not None else None
+            ),
+        )
+
         return ReportResult(
             since_utc=since_utc,
             until_utc=until_utc,
@@ -732,6 +919,7 @@ def generate_report(
             weekly_burn=tuple(weekly_burn),
             total_tokens=grand_total_tokens,
             total_cost_usd=round(grand_cost_sum, 6) if has_any_cost else None,
+            worktrees=wt_summary,
         )
     except Exception as exc:
         if isinstance(exc, (InvalidInputError, StorageError)):
