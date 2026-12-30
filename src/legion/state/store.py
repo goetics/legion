@@ -156,6 +156,24 @@ CREATE TABLE IF NOT EXISTS campaigns (
     updated_at_utc TEXT NOT NULL,
     last_auth_id TEXT
 );
+
+CREATE TABLE IF NOT EXISTS runner_runs (
+    run_id TEXT PRIMARY KEY,
+    stamp TEXT NOT NULL,
+    lease_id TEXT,
+    harness TEXT NOT NULL,
+    model TEXT,
+    wt_dir TEXT NOT NULL,
+    log_path TEXT NOT NULL,
+    worker_exit_code INTEGER,
+    gate_passed INTEGER,
+    gate_exit_code INTEGER,
+    timed_out INTEGER NOT NULL DEFAULT 0,
+    duration_ms REAL NOT NULL,
+    recorded_at_utc TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_runner_runs_lease_id ON runner_runs(lease_id);
 """
 
 _SENSITIVITY_RANK: dict[str, int] = {"nonsensitive": 0, "in_house": 1, "local_only": 2}
@@ -732,6 +750,65 @@ class CoordStore:
                 "SELECT * FROM leases WHERE worktree_path IS NOT NULL ORDER BY created_at_utc DESC"
             ).fetchall()
             return [self._row_to_lease(r) for r in rows]
+
+    def get_lease(self, lease_id: str) -> LeaseRecord | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM leases WHERE lease_id = ?", (lease_id,)).fetchone()
+            return self._row_to_lease(row) if row is not None else None
+
+    def record_runner_run(
+        self,
+        *,
+        run_id: str,
+        stamp: str,
+        lease_id: str | None,
+        harness: str,
+        model: str | None,
+        wt_dir: str,
+        log_path: str,
+        worker_exit_code: int | None,
+        gate_passed: bool | None,
+        gate_exit_code: int | None,
+        timed_out: bool,
+        duration_ms: float,
+        recorded_at_utc: str,
+    ) -> None:
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO runner_runs (
+                    run_id, stamp, lease_id, harness, model, wt_dir, log_path,
+                    worker_exit_code, gate_passed, gate_exit_code, timed_out,
+                    duration_ms, recorded_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    stamp,
+                    lease_id,
+                    harness,
+                    model,
+                    wt_dir,
+                    log_path,
+                    worker_exit_code,
+                    (1 if gate_passed else 0) if gate_passed is not None else None,
+                    gate_exit_code,
+                    1 if timed_out else 0,
+                    duration_ms,
+                    recorded_at_utc,
+                ),
+            )
+
+    def list_runner_runs(self, *, lease_id: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if lease_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM runner_runs WHERE lease_id = ? ORDER BY recorded_at_utc DESC",
+                    (lease_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute("SELECT * FROM runner_runs ORDER BY recorded_at_utc DESC").fetchall()
+            return [dict(r) for r in rows]
 
     def _expire_overdue_leases_tx(self, conn: sqlite3.Connection, now_utc: datetime) -> int:
         # Crash-recovery TTL expiry applies to ACTIVE leases only; PENDING_POLL_RELEASE

@@ -74,6 +74,10 @@ class TelemetryLogger:
     def worktrees_path(self) -> Path:
         return self._dir / "worktrees.jsonl"
 
+    @property
+    def runs_path(self) -> Path:
+        return self._dir / "runs.jsonl"
+
     def _append_bytes(self, path: Path, payload: bytes) -> None:
         try:
             self._dir.mkdir(parents=True, exist_ok=True)
@@ -120,3 +124,8 @@ class TelemetryLogger:
         payload = serialize_bounded_record(record, max_bytes=self._max_record_bytes)
         self._append_bytes(self.worktrees_path, payload)
         return self.worktrees_path
+
+    def append_run_event(self, record: dict[str, Any]) -> Path:
+        payload = serialize_bounded_record(record, max_bytes=self._max_record_bytes)
+        self._append_bytes(self.runs_path, payload)
+        return self.runs_path

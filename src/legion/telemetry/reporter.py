@@ -134,6 +134,28 @@ class WorktreeReportSummary:
 
 
 @dataclass(frozen=True)
+class RunReportSummary:
+    total_runs: int = 0
+    worker_ok: int = 0
+    gate_passed: int = 0
+    gate_failed: int = 0
+    timed_out: int = 0
+    avg_duration_ms: float | None = None
+    by_harness: dict[str, int] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "total_runs": self.total_runs,
+            "worker_ok": self.worker_ok,
+            "gate_passed": self.gate_passed,
+            "gate_failed": self.gate_failed,
+            "timed_out": self.timed_out,
+            "avg_duration_ms": self.avg_duration_ms,
+            "by_harness": dict(self.by_harness) if self.by_harness else {},
+        }
+
+
+@dataclass(frozen=True)
 class ReportResult:
     since_utc: datetime | None
     until_utc: datetime | None
@@ -146,6 +168,7 @@ class ReportResult:
     total_tokens: int = 0
     total_cost_usd: float | None = None
     worktrees: WorktreeReportSummary = WorktreeReportSummary()
+    runs: RunReportSummary = RunReportSummary()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -163,6 +186,7 @@ class ReportResult:
             "by_slice": [s.to_dict() for s in self.by_slice],
             "weekly_burn": [w.to_dict() for w in self.weekly_burn],
             "worktrees": self.worktrees.to_dict(),
+            "runs": self.runs.to_dict(),
         }
 
 
@@ -434,6 +458,69 @@ def _read_validated_worktree_events(path: Path) -> tuple[list[_WorktreeRow], int
     return rows, corrupt
 
 
+_RunRow = tuple[
+    int,
+    str,
+    str,
+    str,
+    int | None,
+    bool | None,
+    bool,
+    float | None,
+]
+
+
+def _read_validated_run_events(path: Path) -> tuple[list[_RunRow], int]:
+    """Return validated run.complete event rows and corrupt record count."""
+    if not path.is_file():
+        return [], 0
+    rows: list[_RunRow] = []
+    corrupt = 0
+    try:
+        with path.open("rb") as fh:
+            for line_no, raw_line in enumerate(fh, start=1):
+                stripped = raw_line.strip()
+                if not stripped:
+                    continue
+                try:
+                    obj = json.loads(stripped.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    corrupt += 1
+                    continue
+                if not isinstance(obj, dict):
+                    corrupt += 1
+                    continue
+                event_id = obj.get("event_id")
+                event_name = obj.get("event")
+                recorded_raw = obj.get("recorded_at_utc")
+                harness = obj.get("harness")
+                if not (
+                    isinstance(event_id, str)
+                    and event_id.strip()
+                    and event_name == "run.complete"
+                    and isinstance(recorded_raw, str)
+                    and isinstance(harness, str)
+                    and harness.strip()
+                ):
+                    corrupt += 1
+                    continue
+                try:
+                    norm_ts = format_utc(parse_utc(recorded_raw))
+                except InvalidInputError:
+                    corrupt += 1
+                    continue
+                raw_rc = obj.get("worker_exit_code")
+                worker_rc = raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) else None
+                raw_gp = obj.get("gate_passed")
+                gate_passed = raw_gp if isinstance(raw_gp, bool) else None
+                timed_out = obj.get("timed_out") is True
+                dur_ms = _opt_non_neg_float(obj.get("duration_ms"))
+                rows.append((line_no, event_id, norm_ts, harness, worker_rc, gate_passed, timed_out, dur_ms))
+    except OSError as exc:
+        raise StorageError(f"Failed reading run telemetry log {path}: {exc}") from exc
+    return rows, corrupt
+
+
 def generate_report(
     telemetry_dir: Path,
     *,
@@ -452,7 +539,8 @@ def generate_report(
     attempts_rows, att_corrupt = _read_validated_attempts(telemetry_dir / "attempts.jsonl")
     snapshot_rows, snap_corrupt = _read_validated_snapshots(telemetry_dir / "quota_snapshots.jsonl")
     wt_rows, wt_corrupt = _read_validated_worktree_events(telemetry_dir / "worktrees.jsonl")
-    corrupt_records = att_corrupt + snap_corrupt + wt_corrupt
+    run_rows, run_corrupt = _read_validated_run_events(telemetry_dir / "runs.jsonl")
+    corrupt_records = att_corrupt + snap_corrupt + wt_corrupt + run_corrupt
     floor_used_bps = max(0, BPS_SCALE - reserve_floor_bps)
 
     conn: Any = None
@@ -530,6 +618,26 @@ def generate_report(
             conn.executemany(
                 "INSERT INTO raw_worktrees VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 wt_rows,
+            )
+
+        conn.execute(
+            """
+            CREATE TEMP TABLE raw_runs (
+                line_no BIGINT,
+                event_id VARCHAR,
+                recorded_at_utc VARCHAR,
+                harness VARCHAR,
+                worker_exit_code BIGINT,
+                gate_passed BOOLEAN,
+                timed_out BOOLEAN,
+                duration_ms DOUBLE
+            )
+            """
+        )
+        if run_rows:
+            conn.executemany(
+                "INSERT INTO raw_runs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                run_rows,
             )
 
         since_str = format_utc(since_utc) if since_utc is not None else None
@@ -908,6 +1016,78 @@ def generate_report(
             ),
         )
 
+        run_agg = conn.execute(
+            """
+            WITH dedup_runs AS (
+                SELECT
+                    line_no,
+                    event_id,
+                    CAST(recorded_at_utc AS TIMESTAMPTZ) AS ts,
+                    harness,
+                    worker_exit_code,
+                    gate_passed,
+                    timed_out,
+                    duration_ms,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY event_id
+                        ORDER BY CAST(recorded_at_utc AS TIMESTAMPTZ) ASC, line_no ASC
+                    ) AS rn
+                FROM raw_runs
+            ),
+            filtered_runs AS (
+                SELECT *
+                FROM dedup_runs
+                WHERE rn = 1
+                  AND (? IS NULL OR ts >= CAST(? AS TIMESTAMPTZ))
+                  AND (? IS NULL OR ts < CAST(? AS TIMESTAMPTZ))
+            )
+            SELECT
+                COUNT(*) AS total_runs,
+                COUNT(*) FILTER (WHERE worker_exit_code = 0 AND NOT timed_out) AS worker_ok,
+                COUNT(*) FILTER (WHERE gate_passed IS TRUE) AS gate_passed,
+                COUNT(*) FILTER (WHERE gate_passed IS FALSE) AS gate_failed,
+                COUNT(*) FILTER (WHERE timed_out) AS timed_out,
+                AVG(duration_ms) AS avg_duration_ms
+            FROM filtered_runs
+            """,
+            [since_str, since_str, until_str, until_str],
+        ).fetchone()
+        harness_rows = conn.execute(
+            """
+            WITH dedup_runs AS (
+                SELECT
+                    line_no,
+                    event_id,
+                    CAST(recorded_at_utc AS TIMESTAMPTZ) AS ts,
+                    harness,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY event_id
+                        ORDER BY CAST(recorded_at_utc AS TIMESTAMPTZ) ASC, line_no ASC
+                    ) AS rn
+                FROM raw_runs
+            )
+            SELECT harness, COUNT(*) AS cnt
+            FROM dedup_runs
+            WHERE rn = 1
+              AND (? IS NULL OR ts >= CAST(? AS TIMESTAMPTZ))
+              AND (? IS NULL OR ts < CAST(? AS TIMESTAMPTZ))
+            GROUP BY harness
+            ORDER BY harness ASC
+            """,
+            [since_str, since_str, until_str, until_str],
+        ).fetchall()
+        run_summary = RunReportSummary(
+            total_runs=int(run_agg[0]) if run_agg is not None else 0,
+            worker_ok=int(run_agg[1]) if run_agg is not None else 0,
+            gate_passed=int(run_agg[2]) if run_agg is not None else 0,
+            gate_failed=int(run_agg[3]) if run_agg is not None else 0,
+            timed_out=int(run_agg[4]) if run_agg is not None else 0,
+            avg_duration_ms=(
+                round(float(run_agg[5]), 2) if run_agg is not None and run_agg[5] is not None else None
+            ),
+            by_harness={str(r[0]): int(r[1]) for r in harness_rows},
+        )
+
         return ReportResult(
             since_utc=since_utc,
             until_utc=until_utc,
@@ -920,6 +1100,7 @@ def generate_report(
             total_tokens=grand_total_tokens,
             total_cost_usd=round(grand_cost_sum, 6) if has_any_cost else None,
             worktrees=wt_summary,
+            runs=run_summary,
         )
     except Exception as exc:
         if isinstance(exc, (InvalidInputError, StorageError)):

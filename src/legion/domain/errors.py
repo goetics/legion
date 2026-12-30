@@ -11,6 +11,7 @@ EXIT_NO_ELIGIBLE_PROVIDER = 3
 EXIT_QUOTA_UNAVAILABLE = 4
 EXIT_STORAGE_ERROR = 5
 EXIT_EXEC_FAILED = 6
+EXIT_BINARY_NOT_FOUND = 127
 
 
 class LegionError(Exception):
@@ -68,3 +69,8 @@ class QuotaParseError(QuotaPollError):
 class StorageError(LegionError):
     exit_code = EXIT_STORAGE_ERROR
     error_code = "STORAGE_ERROR"
+
+
+class RunnerBinaryNotFoundError(LegionError):
+    exit_code = EXIT_BINARY_NOT_FOUND
+    error_code = "RUNNER_BINARY_NOT_FOUND"

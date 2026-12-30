@@ -50,6 +50,7 @@ from legion.domain.models import (
     format_utc,
 )
 from legion.install import discover_adapters, run_doctor, run_install, set_adapter_enabled
+from legion.runners import HARNESS_NAMES, discover_shims, run_shim
 from legion.service import ExecResult, LegionService, QuotaResult, RecordResult
 from legion.shims import apply_proposed_shim, export_failure_report_markdown, summarize_failures
 from legion.telemetry.reporter import ReportResult
@@ -598,6 +599,53 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     wt_probe.add_argument("directory", nargs="?", type=Path, default=None, help="Directory to probe")
 
+    p_run = sub.add_parser(
+        "run",
+        parents=[sub_common],
+        help="Run a single headless worker shim inside an isolated `legion wt` worktree",
+    )
+    p_run.add_argument(
+        "run_action",
+        nargs="?",
+        choices=["shims"],
+        default=None,
+        help="Optional action: 'shims' lists available runner binaries on PATH",
+    )
+    p_run.add_argument(
+        "--list-harnesses",
+        action="store_true",
+        default=False,
+        help="List supported harnesses and detected binary paths on PATH",
+    )
+    p_run.add_argument(
+        "--harness",
+        choices=list(HARNESS_NAMES),
+        default=None,
+        help="Target CLI harness (prime, codex, claude, omp)",
+    )
+    p_run.add_argument("--provider", default=None, help="Optional provider hint for harness resolution")
+    p_run.add_argument("--model", default=None, help="Model override (or hint for harness resolution)")
+    p_run.add_argument("--effort", default=None, help="Reasoning/thinking effort level")
+    p_run.add_argument("--lease-id", default=None, help="SQLite lease ID to bind and resolve provider/model")
+    p_run.add_argument("--wt", default=None, help="Existing worktree stamp or path to reuse")
+    p_run.add_argument("--stamp", default=None, help="Explicit worktree stamp when creating a new worktree")
+    p_run.add_argument("--branch-prefix", default="agent", help="Branch prefix for new worktrees")
+    p_run.add_argument("--allow", dest="allow_csv", default=None, help="Override CoW allowlist CSV")
+    p_run.add_argument(
+        "--no-sync", action="store_true", default=False, help="Skip uv sync on worktree create"
+    )
+    p_run.add_argument("--gate", dest="gate_cmd", default=None, help="Verification gate command")
+    p_run.add_argument("--max-turns", type=int, default=15, help="Max autonomous turns (default: 15)")
+    p_run.add_argument("--timeout-sec", type=float, default=None, help="Wall-clock timeout in seconds")
+    p_run.add_argument("--prompt", default=None, help="Inline task prompt")
+    p_run.add_argument("--prompt-file", type=Path, default=None, help="File containing task prompt")
+    p_run.add_argument(
+        "--raw-prompt",
+        action="store_true",
+        default=False,
+        help="Do not append the standard worktree containment trailer",
+    )
+
     return parser
 
 
@@ -753,6 +801,14 @@ def _render_report_text(report: ReportResult) -> None:
             f"uv_remap={wt.uv_cache_remapped_creates}, avg={c_ms}) "
             f"teardowns={wt.teardowns} (backups={wt.backups_created}, "
             f"branches_deleted={wt.branches_deleted}, reaped={wt.reaped_pids_total}, avg={t_ms})"
+        )
+    runs = report.runs
+    if runs.total_runs:
+        r_ms = f"{runs.avg_duration_ms:.1f}ms" if runs.avg_duration_ms is not None else "n/a"
+        print(
+            f"  Runs (`legion run`): total={runs.total_runs} worker_ok={runs.worker_ok} "
+            f"gate_passed={runs.gate_passed} gate_failed={runs.gate_failed} "
+            f"timed_out={runs.timed_out} avg={r_ms}"
         )
 
 
@@ -1298,6 +1354,66 @@ def _run_wt(args: argparse.Namespace) -> int:
     raise InvalidInputError(f"Unsupported wt action: {args.wt_action}")
 
 
+def _run_shim_command(args: argparse.Namespace) -> int:
+    if args.run_action == "shims" or args.list_harnesses:
+        infos = discover_shims()
+        if args.as_json:
+            _print_json({"schema_version": SCHEMA_VERSION, "shims": [i.to_dict() for i in infos]})
+        else:
+            for info in infos:
+                status = "available" if info.available else "missing"
+                ver = f" ({info.version})" if info.version else ""
+                print(
+                    f"  {info.harness:<7} binary={info.binary:<12} status={status:<9} "
+                    f"path={info.path or '-'}{ver}"
+                )
+        return EXIT_OK
+
+    if args.prompt is not None and args.prompt_file is not None:
+        raise InvalidInputError("Specify at most one of --prompt or --prompt-file")
+    try:
+        if args.prompt is not None:
+            prompt_text = str(args.prompt)
+        elif args.prompt_file is not None:
+            prompt_text = args.prompt_file.read_text(encoding="utf-8")
+        elif sys.stdin.isatty():
+            raise InvalidInputError("Provide a task prompt via stdin, --prompt, or --prompt-file")
+        else:
+            prompt_text = sys.stdin.read()
+    except (OSError, UnicodeError) as exc:
+        raise InvalidInputError(f"Cannot read task prompt: {exc}") from exc
+
+    res = run_shim(
+        prompt=prompt_text,
+        harness=args.harness,
+        provider=args.provider,
+        model=args.model,
+        effort=args.effort,
+        lease_id=args.lease_id,
+        wt=args.wt,
+        stamp=args.stamp,
+        branch_prefix=args.branch_prefix,
+        allow_csv=args.allow_csv,
+        no_sync=bool(args.no_sync),
+        gate_cmd=args.gate_cmd,
+        max_turns=args.max_turns,
+        timeout_sec=args.timeout_sec,
+        raw_prompt=bool(args.raw_prompt),
+        state_dir=resolve_state_dir(args.state_dir),
+    )
+    if args.as_json:
+        _print_json(res.to_dict())
+    else:
+        gate_str = "none" if res.gate_passed is None else ("true" if res.gate_passed else "false")
+        print(f"stamp={res.stamp}")
+        print(f"wt_dir={res.wt_dir}")
+        print(f"base_sha={res.base_sha}")
+        print(f"log_path={res.log_path}")
+        print(f"exit_code={res.exit_code}")
+        print(f"gate_passed={gate_str}")
+    return res.exit_code
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     has_separator = "--" in raw_argv
@@ -1339,6 +1455,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_worktree(args)
         if args.command == "wt":
             return _run_wt(args)
+        if args.command == "run":
+            return _run_shim_command(args)
         if args.command == "worker":
             return _run_worker(args, clock)
         if args.command == "config":
