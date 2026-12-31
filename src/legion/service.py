@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import shutil
 import uuid
 from collections.abc import Sequence
@@ -19,7 +20,7 @@ from legion.authorization import (
     revoke_egress_authorization,
     verify_egress_authorization,
 )
-from legion.config import LegionConfig, resolve_shims_dir
+from legion.config import LegionConfig, build_scratch_env, resolve_shims_dir
 from legion.domain.errors import ExecPolicyError, InvalidInputError, QuotaPollError
 from legion.domain.models import (
     BPS_SCALE,
@@ -1038,9 +1039,12 @@ class LegionService:
 
             hb_callback = _heartbeat_only
 
+        scratch_env = build_scratch_env(self._config, repo_path=cwd)
+        child_env = {**os.environ, **scratch_env} if scratch_env else None
         run_res = run_subprocess(
             cmd,
             cwd=cwd,
+            env=child_env,
             timeout_sec=timeout_sec,
             kill_grace_sec=self._config.exec_kill_grace_sec,
             log_file=log_file,
@@ -1214,6 +1218,7 @@ class LegionService:
         resolved_model = model if model is not None else _default_worker_model(provider, claimed_disp.model)
         resolved_effort = effort if effort is not None else claimed_disp.effort
 
+        scratch_env = build_scratch_env(self._config, repo_path=repo_root)
         try:
             worker_res = run_worker(
                 adapter=self._config.get_adapter(provider),
@@ -1233,6 +1238,7 @@ class LegionService:
                 timeout_sec=timeout_sec,
                 strict_ignored=strict_ignored,
                 strict_suppressions=strict_suppressions,
+                extra_env=scratch_env,
                 heartbeat_interval_sec=hb_interval,
                 on_heartbeat=hb_callback,
             )

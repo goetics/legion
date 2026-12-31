@@ -11,7 +11,14 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, NoReturn
 
-from legion.config import default_config_path, load_config, resolve_shims_dir, resolve_state_dir
+from legion.config import (
+    build_scratch_env,
+    default_config_path,
+    load_config,
+    resolve_scratch_dir,
+    resolve_shims_dir,
+    resolve_state_dir,
+)
 from legion.decisions.calibrate import (
     calibrate_traces,
     format_reliability_table,
@@ -305,6 +312,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_install.add_argument("--approve-detected", action="store_true", default=False)
     p_install.add_argument("--approve-provider", action="append", default=[])
     p_install.add_argument("--approve-model", action="append", default=[])
+    p_install.add_argument(
+        "--scratch-dir",
+        default=None,
+        help="Configure [paths].scratch_dir for worker TMPDIR and handoffs (e.g. ~/scratch)",
+    )
     p_install.add_argument("--dry-run", action="store_true", default=False)
 
     p_adapters = sub.add_parser("adapters", parents=[sub_common], help="Inspect or toggle supported adapters")
@@ -326,6 +338,21 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cfg = sub.add_parser("config", parents=[sub_common], help="Inspect Legion configuration paths")
     cfg_sub = p_cfg.add_subparsers(dest="config_action", required=True)
     cfg_sub.add_parser("path", parents=[sub_common], help="Print active config.toml path")
+    p_cfg_scratch = cfg_sub.add_parser(
+        "scratch", parents=[sub_common], help="Print resolved scratch directory"
+    )
+    p_cfg_scratch.add_argument(
+        "--repo",
+        type=Path,
+        default=None,
+        help="Repository or directory path for [paths.overrides] matching (default: cwd)",
+    )
+    p_cfg_scratch.add_argument(
+        "--scratch-dir",
+        type=Path,
+        default=None,
+        help="Explicit scratch directory override",
+    )
 
     sub.add_parser("sessions", parents=[sub_common], help="Show active leases, dispatches, and cooldowns")
 
@@ -1204,6 +1231,7 @@ def _run_worker(args: argparse.Namespace, clock: SystemClock) -> int:
         )
         if not pol.eligible:
             raise InvalidInputError(f"Direct worker run blocked by policy: {','.join(pol.rejection_reasons)}")
+        scratch_env = build_scratch_env(config, repo_path=args.repo)
         result = run_worker(
             adapter=adapter,
             shims=shims,
@@ -1222,6 +1250,7 @@ def _run_worker(args: argparse.Namespace, clock: SystemClock) -> int:
             timeout_sec=args.timeout_sec,
             strict_ignored=args.strict_ignored,
             strict_suppressions=args.strict_suppressions,
+            extra_env=scratch_env,
         )
     _render_job(asdict(result), as_json=args.as_json)
     if result.exit_code != 0 or result.timed_out or result.spawn_error is not None:
@@ -1277,6 +1306,7 @@ def _run_wt(args: argparse.Namespace) -> int:
     state_dir = resolve_state_dir(args.state_dir)
     cfg = load_config(args.config)
     if args.wt_action == "create":
+        scratch_env = build_scratch_env(cfg)
         res = create_wt(
             stamp=args.stamp,
             lease_id=args.lease_id,
@@ -1285,6 +1315,7 @@ def _run_wt(args: argparse.Namespace) -> int:
             no_sync=bool(args.no_sync),
             state_dir=state_dir,
             wt_base_dir=cfg.wt_base_dir,
+            scratch_env=scratch_env,
         )
         if args.as_json:
             _print_json(res.to_dict())
@@ -1387,6 +1418,7 @@ def _run_shim_command(args: argparse.Namespace) -> int:
         raise InvalidInputError(f"Cannot read task prompt: {exc}") from exc
 
     cfg = load_config(args.config)
+    scratch_env = build_scratch_env(cfg)
     res = run_shim(
         prompt=prompt_text,
         harness=args.harness,
@@ -1405,6 +1437,7 @@ def _run_shim_command(args: argparse.Namespace) -> int:
         raw_prompt=bool(args.raw_prompt),
         state_dir=resolve_state_dir(args.state_dir),
         wt_base_dir=cfg.wt_base_dir,
+        scratch_env=scratch_env,
     )
     if args.as_json:
         _print_json(res.to_dict())
@@ -1465,6 +1498,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "worker":
             return _run_worker(args, clock)
         if args.command == "config":
+            if args.config_action == "scratch":
+                cfg_scratch = load_config(args.config)
+                scratch_path, source = resolve_scratch_dir(
+                    cfg_scratch,
+                    repo_path=args.repo,
+                    cli_override=args.scratch_dir,
+                )
+                if args.as_json:
+                    _print_json(
+                        {
+                            "scratch_dir": str(scratch_path),
+                            "source": source,
+                            "tmp_dir": str(scratch_path / "tmp"),
+                            "handoffs_dir": str(scratch_path / "handoffs"),
+                            "reviews_dir": str(scratch_path / "reviews"),
+                        }
+                    )
+                else:
+                    print(scratch_path)
+                return EXIT_OK
             path = default_config_path(args.config)
             if args.as_json:
                 _print_json({"config_path": str(path), "exists": path.is_file()})
@@ -1477,6 +1530,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _print_json(diag)
             else:
                 print(f"Legion Doctor: ok={diag['ok']} config={diag['config_path']}")
+                scratch = diag.get("scratch")
+                if isinstance(scratch, dict):
+                    free_b = scratch.get("free_bytes")
+                    free_s = f"{free_b / (1024**3):.1f}GiB" if isinstance(free_b, int) else "unknown"
+                    print(
+                        f"  scratch: {scratch['path']} "
+                        f"(source={scratch['source']}, fs={scratch.get('fs_type') or 'unknown'}, "
+                        f"writable={scratch['writable']}, free={free_s})"
+                    )
                 for w in diag["warnings"]:
                     print(f"  warning: {w}")
                 for iss in diag["issues"]:
@@ -1489,12 +1551,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 approve_detected=bool(args.approve_detected),
                 approve_providers=args.approve_provider,
                 approve_models=args.approve_model,
+                scratch_dir=args.scratch_dir,
                 dry_run=bool(args.dry_run),
             )
             if args.as_json:
                 _print_json(res.to_dict())
             else:
                 print(f"Legion config: {res.config_path} (wrote={res.wrote_config})")
+                if res.scratch_dir:
+                    print(f"  scratch_dir={res.scratch_dir}")
                 for a in res.adapters:
                     modes_s = ",".join(a.enabled_modes) if a.enabled else "-"
                     print(

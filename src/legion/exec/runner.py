@@ -54,6 +54,7 @@ def run_subprocess(
     cmd: Sequence[str],
     *,
     cwd: Path | None = None,
+    env: dict[str, str] | None = None,
     timeout_sec: float | None = None,
     kill_grace_sec: float = 5.0,
     log_file: Path | None = None,
@@ -87,6 +88,7 @@ def run_subprocess(
             proc = subprocess.Popen(
                 list(cmd),
                 cwd=str(cwd) if cwd is not None else None,
+                env=env,
                 stdout=stdout_target,
                 stderr=stderr_target,
                 start_new_session=True,

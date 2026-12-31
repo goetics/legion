@@ -160,6 +160,7 @@ def run_shim(
     cwd: Path | None = None,
     state_dir: Path | None = None,
     wt_base_dir: Path | None = None,
+    scratch_env: dict[str, str] | None = None,
 ) -> RunResult:
     """Execute a single headless worker inside an isolated `legion wt` worktree."""
     if timeout_sec is not None and timeout_sec <= 0:
@@ -212,6 +213,7 @@ def run_shim(
             cwd=repo_root,
             state_dir=state_dir,
             wt_base_dir=wt_base_dir,
+            scratch_env=scratch_env,
         )
         wt_dir = Path(created.wt_dir)
         wt_stamp = created.stamp
@@ -219,9 +221,11 @@ def run_shim(
 
     base_sha = _git_text(wt_dir, "rev-parse", "HEAD")
 
-    # Build child environment from current env + .wt-env + harness guards.
+    # Build child environment from current env + scratch env + .wt-env + harness guards.
     wt_env = _read_wt_env(wt_dir)
     child_env = dict(os.environ)
+    if scratch_env:
+        child_env.update(scratch_env)
     child_env.update(wt_env)
     child_env.update(spec.extra_env)
 

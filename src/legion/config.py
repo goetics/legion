@@ -6,6 +6,8 @@ import hashlib
 import json
 import math
 import os
+import subprocess
+import tempfile
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -341,6 +343,12 @@ def _default_profiles() -> dict[str, OperatingProfile]:
 
 
 @dataclass(frozen=True)
+class PathsConfig:
+    scratch_dir: Path | None = None
+    overrides: dict[Path, Path] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class LegionConfig:
     cache_ttl_sec: int = 60
     max_stale_sec: int = 900
@@ -369,6 +377,7 @@ class LegionConfig:
     exec_heartbeat_fraction: float = 0.33
     exec_kill_grace_sec: float = 5.0
     wt_base_dir: Path | None = None
+    paths: PathsConfig = field(default_factory=PathsConfig)
     gemini_routing_mode: GeminiRoutingMode = "direct_first"
     default_profile: str = "normal"
     approvals: ApprovalsConfig = field(default_factory=ApprovalsConfig)
@@ -833,6 +842,127 @@ def _parse_wt_base_dir(raw_sec: Any) -> Path | None:
     return expanded
 
 
+def _validate_abs_path_str(raw: Any, ctx: str) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ConfigError(f"Config '{ctx}' must be a non-empty path string")
+    expanded = Path(raw.strip()).expanduser()
+    if not expanded.is_absolute():
+        raise ConfigError(f"Config '{ctx}' must be an absolute path (or start with '~')")
+    return expanded.resolve(strict=False)
+
+
+def _parse_paths(raw_sec: Any) -> PathsConfig:
+    if raw_sec is None:
+        return PathsConfig()
+    if not isinstance(raw_sec, dict):
+        raise ConfigError("Config [paths] must be a table")
+    raw_scratch = raw_sec.get("scratch_dir")
+    scratch_dir = (
+        _validate_abs_path_str(raw_scratch, "paths.scratch_dir") if raw_scratch is not None else None
+    )
+    raw_overrides = raw_sec.get("overrides", {})
+    if not isinstance(raw_overrides, dict):
+        raise ConfigError("Config [paths.overrides] must be a table")
+    overrides: dict[Path, Path] = {}
+    for key, val in raw_overrides.items():
+        prefix_path = _validate_abs_path_str(key, f"paths.overrides.{key}")
+        target_path = _validate_abs_path_str(val, f"paths.overrides.{key}")
+        overrides[prefix_path] = target_path
+    return PathsConfig(scratch_dir=scratch_dir, overrides=overrides)
+
+
+def _resolve_repo_identity(repo_path: Path | None = None) -> Path:
+    """Resolve canonical main repo root (normalizing worktrees via git-common-dir) or cwd."""
+    start = (repo_path if repo_path is not None else Path.cwd()).expanduser().resolve(strict=False)
+    probe_dir = start if start.is_dir() else start.parent
+    if probe_dir.is_dir():
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(probe_dir), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                common_dir = Path(os.fsdecode(proc.stdout).strip()).resolve(strict=False)
+                if common_dir.name == ".git":
+                    return common_dir.parent
+                return common_dir
+        except OSError:
+            pass
+    return start
+
+
+ScratchSource = Literal["cli", "env", "override", "config", "system_temp"]
+
+
+def resolve_scratch_dir(
+    config: LegionConfig | None = None,
+    *,
+    repo_path: Path | None = None,
+    cli_override: Path | None = None,
+) -> tuple[Path, ScratchSource]:
+    """Resolve active scratch directory and its source using precedence:
+    CLI flag > LEGION_SCRATCH_DIR > [paths.overrides] longest prefix > [paths].scratch_dir > system temp.
+    """
+    if cli_override is not None:
+        return cli_override.expanduser().resolve(strict=False), "cli"
+    env_val = os.environ.get("LEGION_SCRATCH_DIR", "").strip()
+    if env_val:
+        return Path(env_val).expanduser().resolve(strict=False), "env"
+    cfg = config if config is not None else LegionConfig()
+    if cfg.paths.overrides:
+        repo_id = _resolve_repo_identity(repo_path)
+        best_prefix: Path | None = None
+        best_target: Path | None = None
+        for prefix, target in cfg.paths.overrides.items():
+            if repo_id.is_relative_to(prefix) and (
+                best_prefix is None or len(prefix.parts) > len(best_prefix.parts)
+            ):
+                best_prefix = prefix
+                best_target = target
+        if best_target is not None:
+            return best_target, "override"
+    if cfg.paths.scratch_dir is not None:
+        return cfg.paths.scratch_dir, "config"
+    return Path(tempfile.gettempdir()).resolve(strict=False), "system_temp"
+
+
+def ensure_scratch_layout(scratch_root: Path) -> Path:
+    """Create scratch_root/{tmp,handoffs,reviews} and verify tmp is writable; return tmp dir."""
+    tmp_dir = scratch_root / "tmp"
+    for subdir in (tmp_dir, scratch_root / "handoffs", scratch_root / "reviews"):
+        subdir.mkdir(parents=True, exist_ok=True)
+    if not os.access(tmp_dir, os.W_OK):
+        raise PermissionError(f"Scratch tmp directory is not writable: {tmp_dir}")
+    return tmp_dir
+
+
+def build_scratch_env(
+    config: LegionConfig | None = None,
+    *,
+    repo_path: Path | None = None,
+    cli_override: Path | None = None,
+) -> dict[str, str]:
+    """Build TMPDIR/LEGION_SCRATCH_DIR env overrides when a scratch dir is configured and writable.
+
+    Returns an empty dict when falling back to system_temp or if the configured path is unwritable
+    (e.g. inside a strict workspace sandbox).
+    """
+    scratch_root, source = resolve_scratch_dir(config, repo_path=repo_path, cli_override=cli_override)
+    if source == "system_temp":
+        return {}
+    try:
+        tmp_dir = ensure_scratch_layout(scratch_root)
+    except OSError:
+        return {}
+    return {
+        "LEGION_SCRATCH_DIR": str(scratch_root),
+        "TMPDIR": str(tmp_dir),
+        "TEMP": str(tmp_dir),
+        "TMP": str(tmp_dir),
+    }
+
+
 def load_config(path: Path | None = None) -> LegionConfig:
     resolved = resolve_config_path(path)
     if resolved is None:
@@ -896,6 +1026,7 @@ def load_config(path: Path | None = None) -> LegionConfig:
         exec_heartbeat_fraction=heartbeat_fraction,
         exec_kill_grace_sec=_get_finite_float(exec_sec, "kill_grace_sec", 5.0),
         wt_base_dir=_parse_wt_base_dir(raw.get("wt")),
+        paths=_parse_paths(raw.get("paths")),
         gemini_routing_mode=validate_gemini_routing_mode(
             os.environ.get("GEMINI_API_ROUTING_MODE", gemini_sec.get("routing_mode", "direct_first"))
         ),

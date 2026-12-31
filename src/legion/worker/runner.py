@@ -62,6 +62,7 @@ def _execute(
     stderr_log: Path,
     timeout_sec: float | None,
     *,
+    extra_env: dict[str, str] | None = None,
     heartbeat_interval_sec: float | None = None,
     on_heartbeat: Callable[[], None] | None = None,
 ) -> ExecRunResult:
@@ -76,7 +77,7 @@ def _execute(
                 spec.argv,
                 executable=executable,
                 cwd=cwd,
-                env={**os.environ, **spec.env},
+                env={**os.environ, **(extra_env or {}), **spec.env},
                 stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                 stdout=stdout,
                 stderr=stderr,
@@ -134,6 +135,7 @@ def run_worker(
     strict_ignored: bool = False,
     strict_suppressions: bool = False,
     job_id: str | None = None,
+    extra_env: dict[str, str] | None = None,
     heartbeat_interval_sec: float | None = None,
     on_heartbeat: Callable[[], None] | None = None,
 ) -> WorkerRunResult:
@@ -223,6 +225,7 @@ def run_worker(
         stdout_log,
         stderr_log,
         timeout_sec,
+        extra_env=extra_env,
         heartbeat_interval_sec=heartbeat_interval_sec,
         on_heartbeat=on_heartbeat,
     )

@@ -72,6 +72,7 @@ class WtCreateResult:
     copied_files: tuple[str, ...]
     warnings: tuple[str, ...]
     duration_ms: float
+    scratch_dir: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -85,6 +86,7 @@ class WtCreateResult:
             "cow_supported": self.cow_supported,
             "uv_cache_remapped": self.uv_cache_remapped,
             "uv_cache_dir": self.uv_cache_dir,
+            "scratch_dir": self.scratch_dir,
             "copied_files": list(self.copied_files),
             "warnings": list(self.warnings),
             "duration_ms": self.duration_ms,
@@ -437,6 +439,7 @@ def _write_wt_env(
     port: int,
     lease_id: str | None,
     uv_cache_dir: str | None,
+    scratch_env: dict[str, str] | None = None,
 ) -> Path:
     lines = [
         f"WT_STAMP={stamp}",
@@ -446,6 +449,11 @@ def _write_wt_env(
         lines.append(f"WT_LEASE_ID={lease_id}")
     if uv_cache_dir is not None:
         lines.append(f"UV_CACHE_DIR={uv_cache_dir}")
+    if scratch_env:
+        for key in ("LEGION_SCRATCH_DIR", "TMPDIR", "TEMP", "TMP"):
+            val = scratch_env.get(key)
+            if val:
+                lines.append(f"{key}={val}")
     env_path = wt_dir / _WT_ENV_FILENAME
     env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return env_path
@@ -470,6 +478,7 @@ def _sync_uv_if_needed(
     wt_base: Path,
     *,
     no_sync: bool,
+    scratch_env: dict[str, str] | None = None,
 ) -> tuple[bool, str | None, list[str]]:
     warnings: list[str] = []
     if no_sync or not (wt_dir / "uv.lock").is_file() or shutil.which("uv") is None:
@@ -486,6 +495,8 @@ def _sync_uv_if_needed(
         cache_dev = None
 
     env = dict(os.environ)
+    if scratch_env:
+        env.update(scratch_env)
     if cache_dev is None or cache_dev != wt_dev:
         local_cache = wt_base / ".uv-cache"
         local_cache.mkdir(parents=True, exist_ok=True)
@@ -632,6 +643,7 @@ def create_wt(
     cwd: Path | None = None,
     state_dir: Path | None = None,
     wt_base_dir: Path | None = None,
+    scratch_env: dict[str, str] | None = None,
 ) -> WtCreateResult:
     """Create a same-mount isolated Git worktree with CoW bootstrap and optional lease linkage."""
     started = time.monotonic()
@@ -657,7 +669,9 @@ def create_wt(
 
     probe = probe_cow(wt_dir)
     copied_files, copy_warnings = _copy_allowlisted_files(repo_root, wt_dir, allowlist)
-    uv_remapped, uv_cache_dir, uv_warnings = _sync_uv_if_needed(wt_dir, wt_base, no_sync=no_sync)
+    uv_remapped, uv_cache_dir, uv_warnings = _sync_uv_if_needed(
+        wt_dir, wt_base, no_sync=no_sync, scratch_env=scratch_env
+    )
 
     port = compute_wt_port(wt_stamp)
     _write_wt_env(
@@ -666,6 +680,7 @@ def create_wt(
         port=port,
         lease_id=lease_id,
         uv_cache_dir=uv_cache_dir,
+        scratch_env=scratch_env,
     )
     _ensure_wt_env_excluded(git_common_dir)
 
@@ -706,6 +721,7 @@ def create_wt(
         copied_files=copied_files,
         warnings=(*copy_warnings, *uv_warnings),
         duration_ms=duration_ms,
+        scratch_dir=(scratch_env or {}).get("LEGION_SCRATCH_DIR"),
     )
 
 
