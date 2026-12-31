@@ -562,10 +562,18 @@ def _is_worktree_dirty(wt_dir: Path) -> bool:
     return False
 
 
+def resolve_wt_base(repo_root: Path, wt_base_dir: Path | None = None) -> Path:
+    """Resolve the worktree base directory (defaults to `<repo_parent>/.wt` for same-mount CoW)."""
+    if wt_base_dir is not None:
+        return wt_base_dir.expanduser().resolve()
+    return repo_root.parent / ".wt"
+
+
 def _resolve_wt_target(
     stamp_or_path: str,
     *,
     cwd: Path | None = None,
+    wt_base_dir: Path | None = None,
 ) -> tuple[Path, Path, str, str | None, bool]:
     """Return (repo_root, wt_dir, stamp, branch, locked)."""
     repo_root = _resolve_repo_root(cwd)
@@ -573,7 +581,7 @@ def _resolve_wt_target(
     candidate_path = Path(stamp_or_path).expanduser()
     resolved_candidate = candidate_path.resolve() if candidate_path.exists() else None
 
-    wt_base = repo_root.parent / ".wt"
+    wt_base = resolve_wt_base(repo_root, wt_base_dir)
     expected_from_stamp = (wt_base / f"{repo_root.name}-{stamp_or_path}").resolve()
 
     matched: dict[str, Any] | None = None
@@ -623,6 +631,7 @@ def create_wt(
     no_sync: bool = False,
     cwd: Path | None = None,
     state_dir: Path | None = None,
+    wt_base_dir: Path | None = None,
 ) -> WtCreateResult:
     """Create a same-mount isolated Git worktree with CoW bootstrap and optional lease linkage."""
     started = time.monotonic()
@@ -634,9 +643,11 @@ def create_wt(
         raise InvalidInputError("branch_prefix must be non-empty")
 
     allowlist = _resolve_allowlist(repo_root, allow_csv)
-    wt_base = repo_root.parent / ".wt"
-    wt_base.mkdir(parents=True, exist_ok=True)
+    wt_base = resolve_wt_base(repo_root, wt_base_dir)
     wt_dir = (wt_base / f"{repo_root.name}-{wt_stamp}").resolve()
+    if wt_dir.is_relative_to(repo_root):
+        raise InvalidInputError(f"Worktree directory must be outside the repository: {wt_dir}")
+    wt_base.mkdir(parents=True, exist_ok=True)
     branch = f"{prefix}/{wt_stamp}"
 
     if wt_dir.exists():
@@ -703,9 +714,10 @@ def diff_wt(
     *,
     stat_only: bool = False,
     cwd: Path | None = None,
+    wt_base_dir: Path | None = None,
 ) -> bytes:
     """Emit a binary diff (or --stat) of tracked + untracked changes excluding .wt-env without mutating index."""
-    _, wt_dir, _, _, _ = _resolve_wt_target(stamp_or_path, cwd=cwd)
+    _, wt_dir, _, _, _ = _resolve_wt_target(stamp_or_path, cwd=cwd, wt_base_dir=wt_base_dir)
     with tempfile.TemporaryDirectory(prefix="legion-wt-idx-") as tmp:
         temp_index = _copy_index_to_temp(wt_dir, Path(tmp))
         env_extra = {"GIT_INDEX_FILE": str(temp_index)}
@@ -949,10 +961,13 @@ def teardown_wt(
     force_locked: bool = False,
     cwd: Path | None = None,
     state_dir: Path | None = None,
+    wt_base_dir: Path | None = None,
 ) -> WtTeardownResult:
     """Safely snapshot, reap orphans, remove worktree, optionally prune branch, and emit telemetry."""
     started = time.monotonic()
-    repo_root, wt_dir, stamp, branch, locked = _resolve_wt_target(stamp_or_path, cwd=cwd)
+    repo_root, wt_dir, stamp, branch, locked = _resolve_wt_target(
+        stamp_or_path, cwd=cwd, wt_base_dir=wt_base_dir
+    )
     if wt_dir == repo_root:
         raise WorktreePolicyError("Refusing to tear down primary repository worktree")
     if locked and not force_locked:

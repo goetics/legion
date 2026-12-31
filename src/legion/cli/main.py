@@ -1275,6 +1275,7 @@ def _run_worktree(args: argparse.Namespace) -> int:
 
 def _run_wt(args: argparse.Namespace) -> int:
     state_dir = resolve_state_dir(args.state_dir)
+    cfg = load_config(args.config)
     if args.wt_action == "create":
         res = create_wt(
             stamp=args.stamp,
@@ -1283,6 +1284,7 @@ def _run_wt(args: argparse.Namespace) -> int:
             allow_csv=args.allow_csv,
             no_sync=bool(args.no_sync),
             state_dir=state_dir,
+            wt_base_dir=cfg.wt_base_dir,
         )
         if args.as_json:
             _print_json(res.to_dict())
@@ -1291,7 +1293,7 @@ def _run_wt(args: argparse.Namespace) -> int:
         return EXIT_OK
 
     if args.wt_action == "diff":
-        raw = diff_wt(args.stamp_or_path, stat_only=bool(args.stat))
+        raw = diff_wt(args.stamp_or_path, stat_only=bool(args.stat), wt_base_dir=cfg.wt_base_dir)
         if hasattr(sys.stdout, "buffer"):
             sys.stdout.buffer.write(raw)
             sys.stdout.buffer.flush()
@@ -1307,6 +1309,7 @@ def _run_wt(args: argparse.Namespace) -> int:
             prune_merged=bool(args.prune_merged),
             force_locked=bool(args.force_locked),
             state_dir=state_dir,
+            wt_base_dir=cfg.wt_base_dir,
         )
         if args.as_json:
             _print_json(td.to_dict())
@@ -1383,6 +1386,7 @@ def _run_shim_command(args: argparse.Namespace) -> int:
     except (OSError, UnicodeError) as exc:
         raise InvalidInputError(f"Cannot read task prompt: {exc}") from exc
 
+    cfg = load_config(args.config)
     res = run_shim(
         prompt=prompt_text,
         harness=args.harness,
@@ -1400,6 +1404,7 @@ def _run_shim_command(args: argparse.Namespace) -> int:
         timeout_sec=args.timeout_sec,
         raw_prompt=bool(args.raw_prompt),
         state_dir=resolve_state_dir(args.state_dir),
+        wt_base_dir=cfg.wt_base_dir,
     )
     if args.as_json:
         _print_json(res.to_dict())

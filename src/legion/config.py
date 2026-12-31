@@ -368,6 +368,7 @@ class LegionConfig:
     )
     exec_heartbeat_fraction: float = 0.33
     exec_kill_grace_sec: float = 5.0
+    wt_base_dir: Path | None = None
     gemini_routing_mode: GeminiRoutingMode = "direct_first"
     default_profile: str = "normal"
     approvals: ApprovalsConfig = field(default_factory=ApprovalsConfig)
@@ -816,6 +817,22 @@ def _parse_profiles(raw_sec: Any) -> dict[str, OperatingProfile]:
     return profiles
 
 
+def _parse_wt_base_dir(raw_sec: Any) -> Path | None:
+    if raw_sec is None:
+        return None
+    if not isinstance(raw_sec, dict):
+        raise ConfigError("Config [wt] must be a table")
+    raw_dir = raw_sec.get("base_dir")
+    if raw_dir is None:
+        return None
+    if not isinstance(raw_dir, str) or not raw_dir.strip():
+        raise ConfigError("Config 'wt.base_dir' must be a non-empty path string")
+    expanded = Path(raw_dir.strip()).expanduser()
+    if not expanded.is_absolute():
+        raise ConfigError("Config 'wt.base_dir' must be an absolute path (or start with '~')")
+    return expanded
+
+
 def load_config(path: Path | None = None) -> LegionConfig:
     resolved = resolve_config_path(path)
     if resolved is None:
@@ -878,6 +895,7 @@ def load_config(path: Path | None = None) -> LegionConfig:
         exec_allowed_binaries=_parse_allowed_binaries(exec_sec.get("allowed_binaries")),
         exec_heartbeat_fraction=heartbeat_fraction,
         exec_kill_grace_sec=_get_finite_float(exec_sec, "kill_grace_sec", 5.0),
+        wt_base_dir=_parse_wt_base_dir(raw.get("wt")),
         gemini_routing_mode=validate_gemini_routing_mode(
             os.environ.get("GEMINI_API_ROUTING_MODE", gemini_sec.get("routing_mode", "direct_first"))
         ),

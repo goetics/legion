@@ -15,8 +15,14 @@ from pathlib import Path
 import pytest
 
 from legion.cli.main import main
-from legion.config import LegionConfig
-from legion.domain.errors import EXIT_INVALID_INPUT, EXIT_OK, EXIT_POLICY_VIOLATION, InvalidInputError
+from legion.config import LegionConfig, load_config
+from legion.domain.errors import (
+    EXIT_INVALID_INPUT,
+    EXIT_OK,
+    EXIT_POLICY_VIOLATION,
+    ConfigError,
+    InvalidInputError,
+)
 from legion.domain.models import (
     AssuranceTier,
     ModelResolution,
@@ -28,6 +34,7 @@ from legion.domain.models import (
     Sensitivity,
     TaskKind,
 )
+from legion.install import run_install
 from legion.state.store import CoordStore
 from legion.wt import (
     compute_wt_port,
@@ -454,3 +461,90 @@ def test_find_cwd_pids_darwin_lsof_parses_stdout_on_returncode_1(
     monkeypatch.setattr(subprocess, "run", _fake_run)
 
     assert _find_cwd_pids(tmp_path) == [4242]
+
+
+def test_wt_base_dir_config_and_cli_lifecycle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _init_repo(tmp_path)
+    state_dir = tmp_path / "legion-state"
+    custom_wt_base = tmp_path / "custom-worktrees"
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(f'[wt]\nbase_dir = "{custom_wt_base}"\n', encoding="utf-8")
+
+    cfg = load_config(cfg_path)
+    assert cfg.wt_base_dir == custom_wt_base
+
+    # Validation errors on invalid [wt] config
+    bad_rel = tmp_path / "bad-rel.toml"
+    bad_rel.write_text('[wt]\nbase_dir = "relative/wt"\n', encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config(bad_rel)
+
+    bad_empty = tmp_path / "bad-empty.toml"
+    bad_empty.write_text('[wt]\nbase_dir = "   "\n', encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config(bad_empty)
+
+    bad_tbl = tmp_path / "bad-tbl.toml"
+    bad_tbl.write_text('wt = "not-a-table"\n', encoding="utf-8")
+    with pytest.raises(ConfigError):
+        load_config(bad_tbl)
+
+    # Rejects worktree base inside the repository
+    with pytest.raises(InvalidInputError):
+        create_wt(stamp="inside", no_sync=True, cwd=repo, state_dir=state_dir, wt_base_dir=repo / "nested")
+
+    # End-to-end CLI: create, diff, teardown using config.toml [wt].base_dir
+    monkeypatch.chdir(repo)
+    rc = main(
+        [
+            "--config",
+            str(cfg_path),
+            "--state-dir",
+            str(state_dir),
+            "wt",
+            "create",
+            "--stamp",
+            "cfg1",
+            "--no-sync",
+        ]
+    )
+    assert rc == EXIT_OK
+    expected_wt = (custom_wt_base / f"{repo.name}-cfg1").resolve()
+    assert Path(capsys.readouterr().out.strip()) == expected_wt
+    assert expected_wt.is_dir()
+    assert not (repo.parent / ".wt").exists()
+
+    (expected_wt / "README.md").write_text("changed\n", encoding="utf-8")
+    rc = main(["--config", str(cfg_path), "wt", "diff", "cfg1", "--stat"])
+    assert rc == EXIT_OK
+    assert "README.md" in capsys.readouterr().out
+
+    rc = main(
+        [
+            "--config",
+            str(cfg_path),
+            "--state-dir",
+            str(state_dir),
+            "wt",
+            "teardown",
+            "cfg1",
+            "--delete-branch",
+        ]
+    )
+    assert rc == EXIT_OK
+    assert not expected_wt.exists()
+
+
+def test_fresh_install_includes_commented_wt_base_dir(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.toml"
+    res = run_install(config_path=cfg_path, non_interactive=True)
+    assert res.wrote_config is True
+    raw = cfg_path.read_text(encoding="utf-8")
+    assert "# [wt]" in raw
+    assert '# base_dir = "~/worktrees"' in raw
+    assert "parallel to the repo dir" in raw
+    assert load_config(cfg_path).wt_base_dir is None

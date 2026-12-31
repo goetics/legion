@@ -423,3 +423,48 @@ echo "ran with lease=$WT_LEASE_ID"
     assert rc_shims == EXIT_OK
     shims_payload = json.loads(capsys.readouterr().out)
     assert len(shims_payload["shims"]) == 4
+
+
+def test_run_cli_respects_wt_base_dir_from_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    repo = _init_repo(tmp_path)
+    state_dir = tmp_path / "state"
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    _install_fake_cli(fake_bin, "codex", "cat >/dev/null\necho ok\n")
+    monkeypatch.setenv("PATH", f"{fake_bin}:{os.environ.get('PATH', '')}")
+
+    custom_wt_base = tmp_path / "custom-wt"
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(f'[wt]\nbase_dir = "{custom_wt_base}"\n', encoding="utf-8")
+
+    monkeypatch.chdir(repo)
+    rc = main(
+        [
+            "--config",
+            str(cfg_path),
+            "--state-dir",
+            str(state_dir),
+            "--json",
+            "run",
+            "--harness",
+            "codex",
+            "--stamp",
+            "cfg-run",
+            "--prompt",
+            "hello",
+            "--no-sync",
+        ]
+    )
+    assert rc == EXIT_OK
+    payload = json.loads(capsys.readouterr().out)
+    expected_wt = (custom_wt_base / f"{repo.name}-cfg-run").resolve()
+    expected_log = (custom_wt_base / ".logs" / f"{repo.name}-cfg-run.log").resolve()
+    assert Path(payload["wt_dir"]) == expected_wt
+    assert Path(payload["log_path"]) == expected_log
+    assert expected_wt.is_dir()
+    assert expected_log.is_file()
+    assert not (repo.parent / ".wt").exists()

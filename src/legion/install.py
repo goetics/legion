@@ -126,34 +126,39 @@ def _active_models_for_providers(providers: set[str]) -> tuple[str, ...]:
     )
 
 
-def _fresh_config_skeleton() -> dict[str, Any]:
-    return {
-        "routing": {"default_profile": "normal"},
-        "approvals": {"providers": [], "models": [], "deployments": []},
-        "adapters": {
-            "codex": {"enabled": False, "enabled_modes": ["implement", "review"]},
-            "agy": {"enabled": False, "enabled_modes": ["review"]},
-            "prime": {
-                "enabled": False,
-                "enabled_modes": ["implement"],
-                "max_concurrent_sessions": 2,
-                "rate_limit_cooldown_sec": 90,
-                "default_max_turns": 30,
-            },
-            "claude": {"enabled": False, "enabled_modes": ["implement", "review"]},
+def _fresh_config_skeleton() -> tomlkit.TOMLDocument:
+    doc = tomlkit.document()
+    doc["routing"] = {"default_profile": "normal"}
+    doc["approvals"] = {"providers": [], "models": [], "deployments": []}
+    doc["adapters"] = {
+        "codex": {"enabled": False, "enabled_modes": ["implement", "review"]},
+        "agy": {"enabled": False, "enabled_modes": ["review"]},
+        "prime": {
+            "enabled": False,
+            "enabled_modes": ["implement"],
+            "max_concurrent_sessions": 2,
+            "rate_limit_cooldown_sec": 90,
+            "default_max_turns": 30,
         },
-        "profiles": {
-            "normal": {
-                "description": "Standard routing and review requirements",
-                "preferences": {"budget_mode": "normal"},
-            },
-            "economy": {
-                "description": "Prefer inexpensive models and conserve paid quota",
-                "preferences": {"budget_mode": "tight"},
-                "concessions": {"allow_below_variant_floor": ["lightweight", "standard"]},
-            },
+        "claude": {"enabled": False, "enabled_modes": ["implement", "review"]},
+    }
+    doc["profiles"] = {
+        "normal": {
+            "description": "Standard routing and review requirements",
+            "preferences": {"budget_mode": "normal"},
+        },
+        "economy": {
+            "description": "Prefer inexpensive models and conserve paid quota",
+            "preferences": {"budget_mode": "tight"},
+            "concessions": {"allow_below_variant_floor": ["lightweight", "standard"]},
         },
     }
+    doc.add(tomlkit.nl())
+    doc.add(tomlkit.comment("[wt]"))
+    doc.add(tomlkit.comment("Override where `legion wt` and `legion run` create worktrees."))
+    doc.add(tomlkit.comment("Default: parallel to the repo dir (`<repo_parent>/.wt`) for same-mount CoW."))
+    doc.add(tomlkit.comment('base_dir = "~/worktrees"'))
+    return doc
 
 
 def run_install(

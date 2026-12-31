@@ -31,6 +31,7 @@ from legion.wt.engine import (
     _resolve_repo_root,
     _resolve_wt_target,
     create_wt,
+    resolve_wt_base,
 )
 
 
@@ -158,6 +159,7 @@ def run_shim(
     raw_prompt: bool = False,
     cwd: Path | None = None,
     state_dir: Path | None = None,
+    wt_base_dir: Path | None = None,
 ) -> RunResult:
     """Execute a single headless worker inside an isolated `legion wt` worktree."""
     if timeout_sec is not None and timeout_sec <= 0:
@@ -189,7 +191,9 @@ def run_shim(
     repo_root = _resolve_repo_root(cwd)
     wt_target = wt
     if wt_target is not None:
-        repo_root, wt_dir, wt_stamp, branch, _ = _resolve_wt_target(wt_target, cwd=repo_root)
+        repo_root, wt_dir, wt_stamp, branch, _ = _resolve_wt_target(
+            wt_target, cwd=repo_root, wt_base_dir=wt_base_dir
+        )
         if lease_id is not None and state_dir is not None:
             store = CoordStore(state_dir / "state" / "coord.sqlite3")
             with contextlib.suppress(InvalidInputError):
@@ -207,6 +211,7 @@ def run_shim(
             no_sync=no_sync,
             cwd=repo_root,
             state_dir=state_dir,
+            wt_base_dir=wt_base_dir,
         )
         wt_dir = Path(created.wt_dir)
         wt_stamp = created.stamp
@@ -231,7 +236,7 @@ def run_shim(
     )
 
     # Deterministic log path outside the git tree.
-    wt_base = repo_root.parent / ".wt"
+    wt_base = resolve_wt_base(repo_root, wt_base_dir)
     logs_dir = wt_base / ".logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     log_path = (logs_dir / f"{repo_root.name}-{wt_stamp}.log").resolve()

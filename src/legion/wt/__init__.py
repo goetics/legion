@@ -12,6 +12,7 @@ from legion.wt.engine import (
     diff_wt,
     list_wt,
     probe_cow,
+    resolve_wt_base,
     teardown_wt,
 )
 
@@ -27,5 +28,6 @@ __all__ = [
     "diff_wt",
     "list_wt",
     "probe_cow",
+    "resolve_wt_base",
     "teardown_wt",
 ]
